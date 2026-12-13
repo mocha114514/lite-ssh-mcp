@@ -1,5 +1,5 @@
 /**
- * Readable-history regressions for ED/EL. The emulator and recorder run entirely
+ * Readable-history regressions for erases and redraws. The emulator and recorder run entirely
  * in memory; no user files, terminal sessions or private credentials are used.
  */
 import assert from 'node:assert/strict';
@@ -64,18 +64,55 @@ for (const split of [false, true]) {
   });
 }
 
+function memoryRecorder() {
+  // No stat method: this is only a writer seam, not an acquired disk object.
+  const handle = {
+    write: async (buffer: Buffer, _offset: number, length: number) => ({ bytesWritten: length, buffer }),
+    close: async () => undefined,
+  } as unknown as FileHandle;
+  return ReadableRecorder.createWithHandle(
+    handle,
+    'vb-test/erase-regression/memory-only-not-created.context.log',
+    { ip: '192.0.2.10', port: 22, username: 'synthetic', codename: 'erase_regression' },
+  );
+}
+
+test('ALT cursor movement alone is silent; leaving a partial redraw seals the real suffix', async () => {
+  const home = '\x1b[?1049h失败\x1b[H';
+  assert.equal(await bodyOf([home, '\x1b[?1049l']), '失败');
+  assert.equal(await bodyOf([home + '成', '\x1b[?1049l']), '失败成败');
+});
+
+for (const split of [false, true]) {
+  test('ALT addressed redraw preserves the 1000-code-point preview, split=' + split, async () => {
+    const recorder = await memoryRecorder();
+    const model = new ScreenModel({ nonce: 'redraw', onLine: line => recorder.recordLine(line) });
+    try {
+      recorder.beginRound();
+      const first = '\x1b[?1049h失败\x1b[1G成';
+      const last = '功\x1b[?1049l';
+      if (split) {
+        const frame = await model.write(first);
+        assert.equal(frame.lines[0], '成败'); // Live frame, not a completed redraw.
+        assert.equal(frame.cursor.x, 2);
+        await model.write(last);
+      } else await model.write(first + last);
+      const padding = 'x'.repeat(995);
+      await model.write(padding + '\r\n');
+      const result = await recorder.endRound(0);
+      assert.equal(result.outputCharacters, 1000);
+      assert.equal(result.outputOmitted, false);
+      assert.equal(result.output, '失败成功' + padding + '\n');
+    } finally {
+      model.dispose();
+      await recorder.close({ remove: false });
+    }
+  });
+}
+
 for (const body of ['x'.repeat(501), '😀'.repeat(999), '😀'.repeat(1000)]) {
   test(`EL keeps the actual Unicode count and preview threshold (${[...body].length} body code points)`, async () => {
-    // No stat method: this is only a writer seam, not an acquired disk object.
-    const handle = {
-      write: async (buffer: Buffer, _offset: number, length: number) => ({ bytesWritten: length, buffer }),
-      close: async () => undefined,
-    } as unknown as FileHandle;
-    const recorder = await ReadableRecorder.createWithHandle(
-      handle,
-      'vb-test/erase-regression/memory-only-not-created.context.log',
-      { ip: '192.0.2.10', port: 22, username: 'synthetic', codename: 'erase_regression' },
-    );
+    const recorder = await memoryRecorder();
     const model = new ScreenModel({
       nonce: 'erase-regression', cols: 80, rows: 24,
       onLine: line => recorder.recordLine(line),

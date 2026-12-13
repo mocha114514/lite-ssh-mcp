@@ -488,7 +488,11 @@ export class ScreenModel {
    * The emulator itself holds the pending row, including wide cells and spaces. */
   private flushAutomatic(): void {
     const buffer = this.terminal.buffer.active;
-    if (this.cursors[buffer.type].rewriting && this.hasOccupiedCells(buffer, buffer.cursorX)) return;
+    const cursor = this.cursors[buffer.type];
+    const seq = buffer.baseY + buffer.cursorY + this.evictedRows(buffer);
+    // Addressing can redraw a captured row without a CR/BS checkpoint. Keep
+    // its original prefix for comparison: cursor motion alone isn't output.
+    if ((cursor.rewriting || cursor.addressedRows.has(seq)) && this.hasOccupiedCells(buffer, buffer.cursorX)) return;
     this.flushLine();
   }
 
