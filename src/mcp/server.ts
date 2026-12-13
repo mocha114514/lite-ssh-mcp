@@ -7,7 +7,7 @@ import { normalizeIp } from '../core/targets.js';
 import { ConnectionPool } from '../ssh/pool.js';
 import { TerminalService } from '../terminal/service.js';
 import { TransferManager } from '../sftp/manager.js';
-import type { InputAction } from '../core/types.js';
+import type { InputAction, RoundResult } from '../core/types.js';
 
 export const VERSION = '0.2.2';
 const ip = z.string().refine(value => isIP(value) !== 0, 'Use a literal IPv4/IPv6 address.').describe('Configured service IP address.');
@@ -27,7 +27,24 @@ function readable(result: Record<string, unknown>): string {
   if (result.ok === false) return `${String(result.code ?? 'ERROR')}: ${String(result.message ?? 'Operation failed.')}\n${JSON.stringify(result)}`;
   if (typeof result.output === 'string') return `${result.output}\n[${String(result.state)}; exitCode=${String(result.exitCode)}; ${String(result.round)}; cache=${String(result.cachePath)}]`;
   const screen = result.screen as { lines?: string[]; cursor?: { x: number; y: number } } | undefined;
-  if (screen?.lines) return `${String(result.state)}; cache=${String(result.cachePath)}; cursor=${JSON.stringify(screen.cursor)}\n${screen.lines.join('\n')}`;
+  if (screen?.lines) {
+    // A screen can show a new round while the previous END is still the latest
+    // completion. Keep its exit and start facts together, never on currentRound.
+    const last = result.lastCompletedRound as RoundResult | null | undefined;
+    const started = last?.commandStartUnknown ? 'unknown' : last?.commandStarted ?? 'unknown';
+    const completed = last
+      ? `${last.round} (exitCode=${last.exitCode}, commandStarted=${started})`
+      : 'null';
+    const header = [
+      String(result.state),
+      `cache=${String(result.cachePath)}`,
+      `cursor=${JSON.stringify(screen.cursor)}`,
+      `currentRound=${String(result.currentRound ?? null)}`,
+      `lastCompletedRound=${completed}`
+    ];
+    if (result.completionOwnership === 'unknown') header.push('completionOwnership=unknown');
+    return `${header.join('; ')}\n${screen.lines.join('\n')}`;
+  }
   return JSON.stringify(result);
 }
 async function respond(operation: () => Promise<Record<string, unknown>> | Record<string, unknown>, isStopping: () => boolean) {

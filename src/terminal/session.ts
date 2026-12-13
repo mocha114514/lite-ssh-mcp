@@ -75,8 +75,9 @@ export class TerminalSession {
   private readonly roundWrites = new SerialQueue();
   private readonly events = new EventEmitter();
   private readonly ended = deferred<void>();
-  private readonly stdoutEnded = deferred<void>();
-  private readonly stderrEnded = deferred<void>();
+  private readonly outputEnded = deferred<void>();
+  private pendingOutputEnds = 2; // One independent EOF each for stdout and stderr.
+  private detachOutput?: () => void;
   private readonly markers = new Map<string, ShellMarker>();
   private readonly nonce = randomBytes(16).toString('hex');
   private readonly initializationTimeout: number;
@@ -243,7 +244,9 @@ export class TerminalSession {
 
   private attach(channel: ClientChannel): void {
     this.channel = channel;
+    let accepting = true;
     const accept = (chunk: Buffer | string): void => {
+      if (!accepting) return;
       channel.pause();
       channel.stderr.pause();
       const bytes = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
@@ -259,19 +262,27 @@ export class TerminalSession {
           if (this.recordingFailure) throw this.recordingFailure;
         }
       }).catch(error => this.failRecording(error)).finally(() => {
-        // Closing still drains already-received buffered data; never freeze a paused stream.
-        if (this.status !== 'closed' && !this.recordingFailure) {
+        // Keep draining during close, but never restart delivery after the cutoff.
+        if (accepting && !this.recordingFailure) {
           channel.resume();
           channel.stderr.resume();
         }
       });
     };
+    this.detachOutput = () => {
+      accepting = false;
+      channel.off('data', accept);
+      channel.stderr.off('data', accept);
+    };
     channel.on('data', accept);
     channel.stderr.on('data', accept);
     channel.on('error', (error: Error) => this.fail(error, 'CONNECTION_LOST'));
     channel.stderr.on('error', (error: Error) => this.fail(error, 'CONNECTION_LOST'));
-    channel.on('end', () => this.stdoutEnded.resolve());
-    channel.stderr.on('end', () => this.stderrEnded.resolve());
+    const onEnd = (): void => {
+      if (--this.pendingOutputEnds === 0) this.outputEnded.resolve();
+    };
+    channel.once('end', onEnd);
+    channel.stderr.once('end', onEnd);
     channel.on('close', () => {
       this.channelClosed = true;
       if (this.status !== 'closing' && this.status !== 'closed') {
@@ -950,6 +961,7 @@ export class TerminalSession {
     this.status = 'closing';
     let failure: LiteSshError | undefined;
     let channelDeadline: unknown;
+    let outputIncomplete = false;
     const cleanup: Record<string, unknown> = {};
     const failed = (error: unknown): void => {
       failure ??= error instanceof LiteSshError ? error : new LiteSshError(
@@ -973,13 +985,14 @@ export class TerminalSession {
           this.channel.resume();
           this.channel.stderr.resume();
           await withTimeout(
-            Promise.all([this.ended.promise, this.stdoutEnded.promise, this.stderrEnded.promise]),
+            Promise.all([this.ended.promise, this.outputEnded.promise]),
             this.initializationTimeout,
             'TERMINAL_CLOSE_TIMEOUT'
           );
         } catch (error) {
-          // Force is a request, not proof. A subsequent real close may still
-          // make the channel outcome known before the final result is built.
+          // A late channel close can confirm ownership. EOF after forced
+          // destruction cannot prove that buffered bytes survived the cutoff.
+          outputIncomplete = this.pendingOutputEnds !== 0;
           channelDeadline = error;
           if (!(error instanceof LiteSshError && error.code === 'TERMINAL_CLOSE_TIMEOUT')) failed(error);
           await attempt(() => this.channel!.destroy());
@@ -987,6 +1000,9 @@ export class TerminalSession {
           await attempt(() => this.channel!.stderr.resume());
         }
       }));
+      // SerialQueue.drain snapshots its tail. Seal admission first, not the
+      // queued work: accepted chunks must finish parsing and committing ENDs.
+      await attempt(() => this.detachOutput?.());
       await attempt(() => this.output.drain());
       await attempt(() => this.roundWrites.drain());
       try {
@@ -1033,6 +1049,15 @@ export class TerminalSession {
       }
 
       const diagnosticLoss: Record<string, unknown> = {};
+      if (outputIncomplete) {
+        // A real channel close is still authoritative for channel ownership,
+        // not for output integrity. Preserve any more specific cleanup failure.
+        diagnosticLoss.cacheMayBeIncomplete = true;
+        failed(new LiteSshError(
+          'TERMINAL_CLOSE_TIMEOUT',
+          'The PTY output streams did not both confirm EOF before forced cleanup.'
+        ));
+      }
       if (recordingErr) {
         diagnosticLoss.recordingErrorCode = recordingErr.code;
         diagnosticLoss.cacheMayBeIncomplete = true;

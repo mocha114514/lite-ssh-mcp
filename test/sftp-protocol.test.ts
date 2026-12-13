@@ -173,6 +173,34 @@ test('real protocol: all four independent policies, source aliases and preserved
   }
 });
 
+test('real protocol: upload and download preserve the existing POSIX target mode, not the source mode', {
+  skip: process.platform === 'win32', timeout: 20000
+}, async () => {
+  let changes = 0;
+  const f = await fixture({ beforeRequest: async request => { if (request.type === 10) changes++; } });
+  try {
+    const localPath = path.join(f.local, 'script');
+    const remote = path.join(f.remote, 'script');
+    const args = { ...f.login, localPath, remotePath: '/script', conflictPolicy: 'overwrite_merge_on' };
+    await fs.writeFile(localPath, 'upload');
+    await fs.chmod(localPath, 0o640);
+    await fs.writeFile(remote, 'old');
+    await fs.chmod(remote, 0o751);
+    const upload = await f.call('upload', args);
+    assert.equal((await f.wait(upload.data.transferId)).state, 'completed');
+    assert.equal(changes, 1);
+    assert.equal(await fs.readFile(remote, 'utf8'), 'upload');
+    assert.equal((await fs.stat(remote)).mode & 0o7777, 0o751);
+
+    await fs.writeFile(remote, 'download');
+    const download = await f.call('download', args);
+    assert.equal((await f.wait(download.data.transferId)).state, 'completed');
+    assert.equal(changes, 1);
+    assert.equal(await fs.readFile(localPath, 'utf8'), 'download');
+    assert.equal((await fs.stat(localPath)).mode & 0o7777, 0o640);
+  } finally { await f.close(); }
+});
+
 test('real protocol: unsupported file publication is zero-write but directory-only works', { timeout: 20000 }, async () => {
   const f = await fixture({ publications: false });
   try {
@@ -357,6 +385,7 @@ test('real protocol: acknowledged mkdir remains partial progress after post-chec
     const done = await f.wait(accepted.data.transferId);
     assert.equal(done.state, 'partial_failed');
     assert.equal(done.directoriesCreated, 1);
+    assert.equal(done.results[0].state, 'directory_created');
     assert.equal(f.ssh.sftpStats.mkdirs, 1);
     assert.equal((await fs.lstat(path.join(f.remote, 'new-directory'))).isDirectory(), true);
   } finally { await f.close(); }

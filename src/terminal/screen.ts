@@ -124,12 +124,14 @@ interface CaptureCursor {
   emittedSeq: number;
   /** Bounded readable row prefix; detects implicit overwrite after reflow. */
   emittedText: string;
+  /** An actual rewrite has started, but its old suffix may still be visible. */
+  rewriting: boolean;
   /** At most the visible row count; permits backward addressing without duplicates. */
   addressedRows: Map<number, string>;
 }
 
 function newCursor(): CaptureCursor {
-  return { emittedSeq: -1, emittedText: '', addressedRows: new Map() };
+  return { emittedSeq: -1, emittedText: '', rewriting: false, addressedRows: new Map() };
 }
 
 /** Do not split a newly changed surrogate pair at a shared high surrogate. */
@@ -159,12 +161,11 @@ export class ScreenModel {
     alternate: newCursor(),
   };
   /**
-   * The public xterm buffer exposes cursor positions but not its scroll margin.
-   * Mirror only the accepted bottom margin (DECSTBM), separately per buffer;
-   * reset/switch/resize paths below keep it aligned with the native emulator.
-   * An absent entry means the default last row, not an unknown cursor state.
+   * Mirror accepted DECSTBM margins per buffer. xterm exposes the cursor but
+   * not the region; RI needs its top, while LF/IND/NEL need the bottom.
+   * An absent entry means the full screen.
    */
-  private readonly scrollBottom: Partial<Record<BufferType, number>> = {};
+  private readonly scrollRegions: Partial<Record<BufferType, { top: number; bottom: number }>> = {};
   /**
    * Number of `onScroll` events seen per buffer. Each scroll creates exactly one
    * row, so with a recorded baseline `evicted = baseLength + (scrolled - baseScrolled) - length`
@@ -180,6 +181,8 @@ export class ScreenModel {
    * boundary is a CRLF or an overwrite waits for the next received byte.
    */
   private pendingCr = false;
+  /** onLineFeed fires after native movement. Remember a stationary LF at its input boundary. */
+  private stationaryLf = false;
   /** One bounded readable-state checkpoint per buffer. CR/BS or a non-advancing
    * index captured old cells; only a witnessed rewrite invalidates their prefix. */
   private readonly rewriteCheckpoints: Partial<Record<BufferType, { baseY: number; x: number; y: number; lines: string[] }>> = {};
@@ -241,9 +244,10 @@ export class ScreenModel {
       // native indexing, but keep the current row identity when it cannot move.
       this.terminal.parser.registerEscHandler({ final: 'E' }, () => this.captureBeforeIndex('E')),
       this.terminal.parser.registerEscHandler({ final: 'D' }, () => this.captureBeforeIndex('D')),
+      this.terminal.parser.registerEscHandler({ final: 'M' }, () => this.captureBeforeReverseIndex()),
       this.terminal.parser.registerCsiHandler({ final: 'r' }, params => this.captureScrollRegion(params)),
       this.terminal.parser.registerCsiHandler({ intermediates: '!', final: 'p' }, () => {
-        delete this.scrollBottom[this.terminal.buffer.active.type];
+        delete this.scrollRegions[this.terminal.buffer.active.type];
         return false; // DECSTR restores full-height margins in the active buffer.
       }),
       // Cursor addressing can replace cells without CR/BS or erase. Preserve
@@ -293,8 +297,8 @@ export class ScreenModel {
    *
    * The transaction is split at destructive CR/BS bytes so the readable line is
    * captured before the cursor rewrite, without depending on packet boundaries.
-   * After such a split the rewritten row is flushed too, so both the overwritten
-   * text and the final readable state are recorded (never as a logical newline).
+   * Publish a complete replacement immediately, but never commit an old suffix
+   * just because the next bytes of a rewrite arrive in a different packet.
    */
   async write(data: string | Uint8Array): Promise<ScreenSnapshot> {
     this.assertLive();
@@ -316,7 +320,7 @@ export class ScreenModel {
       }
       await this.writeChunk(part, startsDestructive(part));
     }
-    if (destructive) this.flushLine();
+    if (destructive || this.cursors[this.terminal.buffer.active.type].rewriting) this.flushAutomatic();
     if (trailing.pending) {
       await this.writeChunk(typeof data === 'string' ? '\r' : new Uint8Array([C0_CR]));
       this.pendingCr = true;
@@ -328,6 +332,12 @@ export class ScreenModel {
   /** Writes one already-split chunk and resolves when xterm has parsed it. */
   private writeChunk(data: string | Uint8Array, controlOnly = false): Promise<void> {
     const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
+    // Only a shortened region can pin an LF below its bottom. A possible CSI r
+    // in this chunk (even split across writes) can install one while parsing.
+    // As with IND/NEL below, xterm alone decides what the bytes actually mean.
+    const last = this.terminal.rows - 1;
+    const isolateLf = (this.scrollRegions.normal?.bottom ?? last) < last ||
+      (this.scrollRegions.alternate?.bottom ?? last) < last || bytes.includes(0x72); // r
     return new Promise<void>((resolve, reject) => {
       let offset = 0;
       let failed = false;
@@ -345,6 +355,10 @@ export class ScreenModel {
         // xterm alone decides whether the candidate actually is IND/NEL.
         let end = offset;
         for (; end < bytes.length; end++) {
+          if (isolateLf && bytes[end] === C0_LF) {
+            if (end === offset) end++; // Isolate LF from both earlier motion and later overwrites.
+            break;
+          }
           if (bytes[end] !== 0x44 && bytes[end] !== 0x45) continue; // D/E
           let previous = end - 1;
           // C0/DEL can execute/be ignored without leaving native ESC state.
@@ -354,6 +368,7 @@ export class ScreenModel {
           if (previous < 0 || bytes[previous] === 0x1b) { end++; break; }
         }
         try {
+          this.stationaryLf = bytes[offset] === C0_LF && this.indexStaysOnRow();
           this.writeBatch(bytes.subarray(offset, end), () => {
             offset = end;
             // Continue inside the native callback, not an awaited microtask.
@@ -375,7 +390,7 @@ export class ScreenModel {
       this.terminal.write(bytes.subarray(offset, end), () => {
         try {
           if (this.frameFailure) throw this.frameFailure.error;
-          if (this.terminal.buffer.active.type === 'alternate') this.flushLine();
+          if (this.terminal.buffer.active.type === 'alternate') this.flushAutomatic();
           if (end === bytes.length) onParsed();
         } catch (error) { onError(error); }
       });
@@ -398,7 +413,7 @@ export class ScreenModel {
     const resized = cols !== this.terminal.cols || rows !== this.terminal.rows;
     this.terminal.resize(cols, rows);
     for (const type of ['normal', 'alternate'] as const) {
-      if (resized) delete this.scrollBottom[type];
+      if (resized) delete this.scrollRegions[type];
       const buffer = type === 'normal' ? this.terminal.buffer.normal : this.terminal.buffer.alternate;
       this.evictBaseScrolled[type] = this.scrolled[type];
       this.evictBaseLength[type] = buffer.length;
@@ -458,23 +473,30 @@ export class ScreenModel {
    * the partial cursor row), so a long soft-wrapped line with no LF is not
    * reduced to its last visible row. The fragment carries no line break
    * (`wrapped: true`) and joins to whatever follows. Used before an END marker,
-   * before an erase/alt switch, and at the end of a destructive write.
+   * before an erase/alt switch, and for explicit caller-requested boundaries.
    */
   flushLine(): void {
     if (this.disposed) return;
     const buffer = this.terminal.buffer.active;
+    this.cursors[buffer.type].rewriting = false;
     this.captureUpTo(buffer.baseY + buffer.cursorY, false);
   }
 
-  /**
-   * Like {@link flushLine}, but forgets the emitted prefix afterwards because a
-   * CR/BS is about to overwrite the current row; the overwritten text is thus
-   * never treated as a prefix of the replacement.
-   */
+  /** Packet and ALT capture-piece boundaries aren't logical boundaries. During
+   * a rewrite, occupied cells ahead of the native cursor still belong to the
+   * previous row image. Leave them on screen, not in the append-only body.
+   * The emulator itself holds the pending row, including wide cells and spaces. */
+  private flushAutomatic(): void {
+    const buffer = this.terminal.buffer.active;
+    if (this.cursors[buffer.type].rewriting && this.hasOccupiedCells(buffer, buffer.cursorX)) return;
+    this.flushLine();
+  }
+
+  /** Seal any previous rewrite. A control alone isn't proof of a new one. */
   private flushBeforeOverwrite(): void {
     if (this.disposed) return;
     const buffer = this.terminal.buffer.active;
-    this.captureUpTo(buffer.baseY + buffer.cursorY, false);
+    this.flushLine();
     this.rewriteCheckpoints[buffer.type] = this.rewriteState();
   }
 
@@ -487,14 +509,19 @@ export class ScreenModel {
     this.terminal.dispose();
   }
 
-  /**
-   * LF handler: the logical line ending one row above the cursor is complete, so
-   * it is emitted with the final row as the terminating record; the cursor's new
-   * row then starts a fresh logical line.
-   */
+  /** The last physical row can be reached from above OR be pinned below the
+   * scroll region. Only the latter leaves the old text on the cursor row. */
   private onLineFeed(): void {
     if (this.disposed) return;
     const buffer = this.terminal.buffer.active;
+    if (this.stationaryLf) {
+      // CRLF can reset X, and LF can clamp a pending wrap. Preserve even an
+      // identical replacement, but don't manufacture an LF for a motionless row.
+      if (this.hasOccupiedCells(buffer, buffer.cursorX)) this.flushBeforeOverwrite();
+      else this.flushLine();
+      return;
+    }
+    delete this.rewriteCheckpoints[buffer.type];
     this.captureUpTo(buffer.baseY + buffer.cursorY - 1, true);
   }
 
@@ -572,6 +599,7 @@ export class ScreenModel {
     }
     if (head.length > 0) this.emitLine(head, true, buffer.type);
     if (terminating) {
+      cursor.rewriting = false;
       this.emitLine(tail ?? '', false, buffer.type);
       cursor.emittedSeq = -1;
       cursor.emittedText = '';
@@ -614,6 +642,7 @@ export class ScreenModel {
         }
         this.rewriteControlOnly = controlOnly || bytes[offset]! < 32 || bytes[offset] === 127;
         try {
+          this.stationaryLf = bytes[offset] === C0_LF && this.indexStaysOnRow();
           this.terminal.write(bytes.subarray(offset, offset + 1), () => {
             try {
               if (this.frameFailure) throw this.frameFailure.error;
@@ -624,14 +653,14 @@ export class ScreenModel {
                 if (this.rewriteControlOnly) this.rewriteCheckpoints[buffer.type] = after;
                 else if (before.baseY !== after.baseY || before.x !== after.x || before.y !== after.y ||
                     before.lines.length !== after.lines.length || after.lines.some((line, row) => line !== before.lines[row])) {
-                  this.forgetEmitted(buffer);
+                  this.beginRowRewrite(buffer);
                 }
               }
               // Observation bytes are not new body-capture boundaries: the
               // first rewrite can still leave old suffix cells in this row.
               // Match ordinary bounded pieces, including dormant checkpoints.
               if (buffer.type === 'alternate' &&
-                  ((offset + 1) % captureSize === 0 || offset + 1 === bytes.length)) this.flushLine();
+                  ((offset + 1) % captureSize === 0 || offset + 1 === bytes.length)) this.flushAutomatic();
               offset++;
               // Queue the next byte before returning to xterm, just as writeChunk
               // does for ordinary batches. Awaiting each byte outside this native
@@ -675,8 +704,8 @@ export class ScreenModel {
     this.flushLine();
     this.cursors.normal = newCursor();
     this.cursors.alternate = newCursor();
-    delete this.scrollBottom.normal;
-    delete this.scrollBottom.alternate;
+    delete this.scrollRegions.normal;
+    delete this.scrollRegions.alternate;
     delete this.rewriteCheckpoints.normal;
     delete this.rewriteCheckpoints.alternate;
     return this.captureParserFrame('reset');
@@ -699,7 +728,7 @@ export class ScreenModel {
       const buffer = this.terminal.buffer.active;
       this.flushLine();
       this.preserveAddressedRows(buffer);
-      this.scrollBottom[buffer.type] = bottom - 1;
+      this.scrollRegions[buffer.type] = { top: top - 1, bottom: bottom - 1 };
     }
     return false;
   }
@@ -709,12 +738,17 @@ export class ScreenModel {
    * it advances. Only the last physical row BELOW a shorter region is a no-op.
    * NEL may still reset X there, but that alone is not a new readable line.
    */
+  private indexStaysOnRow(): boolean {
+    const buffer = this.terminal.buffer.active;
+    const last = this.terminal.rows - 1;
+    return buffer.cursorY === last && (this.scrollRegions[buffer.type]?.bottom ?? last) < last;
+  }
+
   private captureBeforeIndex(final: 'D' | 'E'): boolean {
     if (this.disposed) return false;
     this.rewriteControlOnly = true;
     const buffer = this.terminal.buffer.active;
-    const bottom = this.scrollBottom[buffer.type] ?? this.terminal.rows - 1;
-    if (buffer.cursorY < this.terminal.rows - 1 || buffer.cursorY === bottom) {
+    if (!this.indexStaysOnRow()) {
       this.captureUpTo(buffer.baseY + buffer.cursorY, true);
     } else if (final === 'E' || buffer.cursorX >= this.terminal.cols) {
       // No vertical advance, but NEL returns to column zero; IND also clamps
@@ -730,17 +764,46 @@ export class ScreenModel {
     return false;
   }
 
+  /** RI leaves the current row without a newline. At the top margin it also
+   * inserts a blank row and drops the bottom one. Move captured prefixes with
+   * their rows so revisiting shifted content doesn't record it a second time. */
+  private captureBeforeReverseIndex(): boolean | Promise<boolean> {
+    this.rewriteControlOnly = true;
+    const buffer = this.terminal.buffer.active;
+    this.flushLine();
+    this.preserveAddressedRows(buffer);
+    const region = this.scrollRegions[buffer.type];
+    const top = region?.top ?? 0;
+    if (buffer.cursorY === top) {
+      const base = buffer.baseY + this.evictedRows(buffer);
+      const rows = this.cursors[buffer.type].addressedRows;
+      for (let row = region?.bottom ?? this.terminal.rows - 1; row > top; row--) {
+        const previous = rows.get(base + row - 1);
+        if (previous === undefined) rows.delete(base + row);
+        else rows.set(base + row, previous);
+      }
+      rows.set(base + top, '');
+    }
+    return this.captureParserFrame('reverse-index');
+  }
+
   /** ECH changes only its count range; DCH/ICH shift the remaining row. Use
    * public cell occupancy, not trimmed text length or Unicode/column arithmetic. */
   private characterEditTouchesText(buffer: IBuffer, final: string, params: readonly (number | number[])[]): boolean {
-    const line = buffer.getLine(buffer.baseY + buffer.cursorY);
-    if (!line) return false;
     const column = Math.min(buffer.cursorX, this.terminal.cols - 1);
     const first = params[0];
     const rawCount = Array.isArray(first) ? first[0] : first;
     const count = typeof rawCount === 'number' ? Math.max(1, rawCount) : 1;
     const end = final === 'X' ? Math.min(this.terminal.cols, column + count) : this.terminal.cols;
-    // Erasing a continuation can erase the wide character that owns it.
+    return this.hasOccupiedCells(buffer, column, end);
+  }
+
+  /** Display columns, not string offsets: count printed spaces and either
+   * half of a wide glyph, but not the terminal's untouched null padding. */
+  private hasOccupiedCells(buffer: IBuffer, column: number, end = this.terminal.cols): boolean {
+    if (column >= end) return false;
+    const line = buffer.getLine(buffer.baseY + buffer.cursorY);
+    if (!line) return false;
     const start = column > 0 && line.getCell(column)?.getWidth() === 0 &&
       line.getCell(column - 1)?.getWidth() === 2 ? column - 1 : column;
     for (let col = start; col < end; col++) {
@@ -768,6 +831,19 @@ export class ScreenModel {
     cursor.addressedRows = retained;
   }
 
+  /** A witnessed overwrite starts a fresh image of just this physical row.
+   * Invalidate both possible prefixes, even for identical replacement text.
+   * Keep the sequence watermark for earlier soft wraps and the other rows'
+   * baselines for later cursor visits (e.g. RI, CR redraw, cursor down). */
+  private beginRowRewrite(buffer: IBuffer): void {
+    const cursor = this.cursors[buffer.type];
+    const seq = buffer.baseY + buffer.cursorY + this.evictedRows(buffer);
+    if (cursor.emittedSeq === seq) cursor.emittedText = '';
+    if (cursor.addressedRows.has(seq)) cursor.addressedRows.set(seq, '');
+    cursor.rewriting = true;
+    delete this.rewriteCheckpoints[buffer.type];
+  }
+
   /** Marks the current logical line as fully un-emitted (fresh identity). */
   private forgetEmitted(buffer: IBuffer): void {
     const cursor = this.cursors[buffer.type];
@@ -793,7 +869,7 @@ export class ScreenModel {
     if ((this.terminal.buffer.active.type === 'alternate') === enteringAlternate) return false;
     this.flushLine();
     this.cursors.alternate = newCursor();
-    delete this.scrollBottom.alternate;
+    delete this.scrollRegions.alternate;
     // The outgoing ALT cells are captured above and then discarded. Their
     // checkpoint must not force future normal output into bytewise parsing;
     // the normal checkpoint still belongs to its preserved native buffer.

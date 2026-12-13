@@ -319,6 +319,84 @@ test('a naturally closed channel still drains paused stderr before recorder clos
   } finally { t.mock.restoreAll(); }
 });
 
+for (const missing of ['stdout', 'stderr'] as const) {
+  test(`channel close without ${missing} EOF drains accepted work but reports possible loss`, { timeout: 5000 }, async t => {
+    const { session, channel, recorder, lease, closes } = await opened();
+    (session as unknown as { initializationTimeout: number }).initializationTimeout = 20;
+    const release = t.mock.method(lease, 'release', async () => undefined);
+    const writes = t.mock.method(session.screen, 'write');
+    const late = missing === 'stdout' ? channel : channel.stderr;
+    const ended = missing === 'stdout' ? channel.stderr : channel;
+
+    // Hold the first flush until the real close deadline. The second chunk is
+    // already accepted and must still reach the screen before disposal.
+    let unblock!: () => void;
+    const gate = new Promise<void>(resolve => { unblock = resolve; });
+    t.mock.method(recorder, 'flush', () => gate);
+    t.mock.method(channel, 'destroy', () => { unblock(); return channel; });
+    t.mock.method(channel, 'close', () => {
+      ended.emit('data', Buffer.from('accepted head\r\n'));
+      late.emit('data', Buffer.from('accepted tail\r\n'));
+      ended.emit('end');
+      channel.emit('close');
+    });
+    const closeRecorder = recorder.close.bind(recorder);
+    t.mock.method(recorder, 'close', async () => {
+      // An EOF after the recording cutoff cannot retroactively prove drainage.
+      late.emit('data', Buffer.from('too late\r\n'));
+      late.emit('end');
+      return closeRecorder();
+    });
+    try {
+      const result = await session.close();
+      assert.equal(result.ok, false);
+      assert.equal(result.state, 'closed');
+      assert.equal(result.remoteChannelCleanupConfirmed, true);
+      assert.equal(result.localTerminalClosed, true);
+      assert.equal(result.code, 'TERMINAL_CLOSE_TIMEOUT');
+      assert.equal(result.terminalCleanupErrorCode, 'TERMINAL_CLOSE_TIMEOUT');
+      assert.equal(result.cacheMayBeIncomplete, true);
+      assert.equal(result.cacheRemoved, true);
+      assert.equal(result.recordingErrorCode, undefined);
+
+      late.emit('data', Buffer.from('after disposal\r\n'));
+      const final = await session.read();
+      assert.equal(writes.mock.callCount(), 2);
+      assert.equal(final.recordingErrorCode, undefined);
+      assert.match(JSON.stringify(final.screen), /accepted head.*accepted tail/);
+      assert.equal(closes(), 1);
+      assert.equal(release.mock.callCount(), 1);
+    } finally {
+      unblock();
+      t.mock.restoreAll();
+      channel.destroy();
+      channel.stderr.destroy();
+    }
+  });
+}
+
+test('channel timeout alone does not mark fully drained output incomplete', async t => {
+  const { session, channel, lease } = await opened();
+  (session as unknown as { initializationTimeout: number }).initializationTimeout = 20;
+  t.mock.method(lease, 'release', async () => undefined);
+  t.mock.method(channel, 'close', () => {
+    channel.emit('end');
+    channel.stderr.emit('end');
+  });
+  t.mock.method(channel, 'destroy', () => channel);
+  try {
+    const result = await session.close();
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'TERMINAL_CLOSE_TIMEOUT');
+    assert.equal(result.remoteChannelCleanupConfirmed, false);
+    assert.equal(result.cacheMayBeIncomplete, undefined);
+  } finally {
+    t.mock.restoreAll();
+    channel.destroy();
+    channel.stderr.destroy();
+  }
+});
+
 test('a timed-out shell request on a shared connection reports pending PTY cleanup truthfully', async () => {
   const value = fixture();
   let lateClosed = 0;

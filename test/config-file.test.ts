@@ -12,7 +12,7 @@ import { fixtureRoot } from './helpers/workspace.js';
 
 const root = fixtureRoot('bounded-config');
 let serial = 0;
-async function fixture(text = '{"version":2,"servers":{}}') {
+async function fixture(text: string | Buffer = '{"version":2,"servers":{}}') {
   const directory = path.join(root, String(++serial));
   await ensurePrivateDirectory(directory);
   const file = path.join(directory, 'config.json');
@@ -25,6 +25,46 @@ test('configuration bytes use bounded FD reads, not unbounded readFile', async t
   t.mock.method(fs, 'readFile', async () => { throw new Error('unbounded reader forbidden'); });
   assert.equal(await readConfigurationText(f.file), f.text);
   assert.deepEqual(await new ConfigStore(f.file).listConfigurations(), []);
+});
+
+test('malformed UTF-8 inside otherwise valid JSON cannot be listed or written back on confirmation', async () => {
+  const endpoint = { ip: '192.0.2.10', port: 22 };
+  // Latin-1 emits a single E9 before the closing quote. A lossy UTF-8 decoder
+  // would produce a valid JSON string and silently alter this synthetic value.
+  const original = Buffer.from(JSON.stringify({
+    version: 2,
+    servers: { [endpoint.ip]: { [endpoint.port]: {
+      accounts: { demo: { auth: { type: 'password', password: 'synthetic_marker_é' } } }
+    } } }
+  }), 'latin1');
+  const f = await fixture(original);
+  const store = new ConfigStore(f.file);
+  const invalidEncoding = (error: unknown): boolean => {
+    assert.ok(error instanceof LiteSshError);
+    assert.equal(error.code, 'CONFIG_INVALID');
+    assert.match(error.message, /UTF-8/);
+    assert.equal(JSON.stringify(error.toResult()).includes('synthetic_marker'), false);
+    return true;
+  };
+  await assert.rejects(store.listConfigurations(), invalidEncoding);
+  await assert.rejects(store.confirmHostKey(endpoint, `SHA256:${'A'.repeat(43)}`), invalidEncoding);
+  assert.deepEqual(await fs.readFile(f.file), original);
+  assert.deepEqual(await fs.readdir(f.directory), ['config.json']);
+});
+
+test('a BOM and valid UTF-8 including literal U+FFFD are preserved at the byte limit', async () => {
+  const username = '用户\uFFFD';
+  const text = '\uFEFF' + JSON.stringify({
+    version: 2,
+    servers: { '192.0.2.10': { '22': {
+      accounts: { [username]: { auth: { type: 'password', password: 'fixture' } } }
+    } } }
+  });
+  const f = await fixture(text + ' '.repeat(MAX_CONFIG_BYTES - Buffer.byteLength(text)));
+  assert.equal((await readConfigurationText(f.file)).slice(0, text.length), text);
+  assert.deepEqual(await new ConfigStore(f.file).listConfigurations(), [
+    { ip: '192.0.2.10', port: 22, username }
+  ]);
 });
 
 test('configuration non-regular and oversize gates perform zero opens; missing stays CONFIG_NOT_FOUND', async t => {

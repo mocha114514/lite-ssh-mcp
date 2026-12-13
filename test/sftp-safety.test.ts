@@ -221,12 +221,16 @@ test('a confirmed mkdir remains recorded when its immediate post-check fails', a
   const local = new LocalFileSystem();
   const plan = await planTransfer(local, remote, f.localPath, '/new', policies, TRANSFER_LIMITS, signal());
   let progress = 0;
-  const result = await runTransfer(local, remote, plan, policies, 'synthetic', TRANSFER_LIMITS, signal(), value => {
+  let reportedState: string | undefined;
+  const result = await runTransfer(local, remote, plan, policies, 'synthetic', TRANSFER_LIMITS, signal(), (value, entries) => {
     progress = value.directoriesCreated;
+    reportedState = entries.get(plan.entries[0]!)?.state;
   });
   assert.equal(result.phase, 'partial_failed');
   assert.equal(result.directoriesCreated, 1);
   assert.equal(progress, 1);
+  assert.equal(reportedState, 'directory_created');
+  assert.equal(result.results.get(plan.entries[0]!)?.state, 'directory_created');
   assert.equal((await fs.lstat(path.join(f.remoteRoot, 'new'))).isDirectory(), true);
 });
 
@@ -252,6 +256,151 @@ class HookedMemoryFs extends MemorySftpFs {
     return super.commit(temporary, final, overwrite);
   }
 }
+
+test('cancellation during the last async parent check prevents mkdir dispatch', async () => {
+  const source = new MemorySftpFs();
+  source.directory('/s');
+  const target = new HookedMemoryFs();
+  const controller = new AbortController();
+  const plan = await planTransfer(source, target, '/s', '/new', policies, TRANSFER_LIMITS, controller.signal);
+  let rootChecks = 0;
+  target.onLstat = value => {
+    // After the whole-plan check, the last mkdir guard checks the root again.
+    if (value === '/' && ++rootChecks === 2) controller.abort();
+  };
+  const result = await runTransfer(source, target, plan, policies, 'cancel-mkdir', TRANSFER_LIMITS, controller.signal);
+  assert.equal(result.phase, 'cancelled');
+  assert.equal(result.directoriesCreated, 0);
+  assert.deepEqual(target.mutations, []);
+});
+
+test('lost REMOVE acknowledgement is only a possible residual; explicit refusal is definite', async () => {
+  for (const lost of [true, false]) {
+    const source = new MemorySftpFs();
+    source.file('/s', 'bytes');
+    const target = new MemorySftpFs();
+    const remove = target.unlink.bind(target);
+    let temporary = '';
+    target.unlink = async value => {
+      temporary = value;
+      if (!lost) throw Object.assign(new Error('denied'), { code: 3 });
+      await remove(value);
+      throw new LiteSshError('SFTP_OUTCOME_UNKNOWN', 'Lost reply', { effectPossible: true });
+    };
+    const plan = await planTransfer(source, target, '/s', '/dest', policies, TRANSFER_LIMITS, signal());
+    const result = await runTransfer(source, target, plan, policies, 'remove', TRANSFER_LIMITS, signal());
+    assert.equal(result.phase, 'partial_failed');
+    assert.equal(result.error?.code, 'TEMP_CLEANUP_FAILED');
+    assert.equal(target.content('/dest'), 'bytes');
+    assert.equal(target.nodes.has(temporary), !lost);
+    assert.deepEqual(result.cleanup, {
+      complete: false, outcomeUnknown: lost,
+      residualPaths: lost ? [] : [temporary], possibleResidualPaths: lost ? [temporary] : []
+    });
+  }
+});
+
+test('failed input or output CLOSE is consumed once and never followed by publication', async () => {
+  for (const failing of ['input', 'output']) {
+    const source = new MemorySftpFs();
+    source.file('/s', 'bytes');
+    const target = new MemorySftpFs();
+    const open = source.openRead.bind(source);
+    const create = target.createExclusive.bind(target);
+    const events: string[] = [];
+    const close = async (side: string) => {
+      events.push(side);
+      if (side === failing) throw new LiteSshError('FILE_IO_FAILED', 'Synthetic close failure');
+    };
+    source.openRead = async value => ({ ...await open(value), close: () => close('input') });
+    target.createExclusive = async value => {
+      const handle = await create(value);
+      return {
+        ...handle, close: () => close('output'),
+        stat: async () => {
+          if (events.includes('output')) events.push('stat-after-close');
+          return handle.stat();
+        }
+      };
+    };
+    const plan = await planTransfer(source, target, '/s', '/dest', policies, TRANSFER_LIMITS, signal());
+    const result = await runTransfer(source, target, plan, policies, 'close', TRANSFER_LIMITS, signal());
+    assert.equal(result.error?.code, 'FILE_IO_FAILED');
+    assert.deepEqual(events, ['output', 'input']);
+    assert.equal(result.filesCommitted, 0);
+    assert.equal(result.cleanup.complete, true);
+    assert.equal(await target.lstat('/dest'), undefined);
+  }
+});
+
+test('POSIX replacement uses only target rwx, including 0000; new and matching files need no chmod', async () => {
+  const overwrite = { ...policies, conflictPolicy: 'overwrite_merge_on' } as const;
+  for (const [oldMode, expected, requests] of [
+    [0o7751, 0o751, [0o751]],
+    [0, 0, [0]],
+    [0o4600, 0o600, []],
+    [undefined, 0o600, []]
+  ] as const) {
+    const source = new MemorySftpFs();
+    source.file('/s', 'bytes');
+    source.nodes.get('/s')!.metadata.mode = 0o755;
+    const target = new MemorySftpFs();
+    if (oldMode !== undefined) {
+      target.file('/dest', 'old');
+      target.nodes.get('/dest')!.metadata.mode = oldMode;
+    }
+    const changed: number[] = [];
+    const create = target.createExclusive.bind(target);
+    target.createExclusive = async value => ({
+      ...await create(value),
+      chmod: async (mode: number) => {
+        assert.equal(target.content(value), 'bytes'); // already written, not yet published
+        changed.push(mode);
+        target.nodes.get(value)!.metadata.mode = mode;
+      }
+    });
+    const plan = await planTransfer(source, target, '/s', '/dest', overwrite, TRANSFER_LIMITS, signal());
+    const result = await runTransfer(source, target, plan, overwrite, 'mode', TRANSFER_LIMITS, signal());
+    assert.equal(result.phase, 'completed');
+    assert.deepEqual(changed, requests);
+    assert.equal(target.content('/dest'), 'bytes');
+    assert.equal((await target.lstat('/dest'))?.mode, expected);
+  }
+});
+
+test('failed or ignored chmod, changed target mode and cancellation all preserve the old file', async () => {
+  const overwrite = { ...policies, conflictPolicy: 'overwrite_merge_on' } as const;
+  for (const fault of ['denied', 'ignored', 'changed', 'cancel']) {
+    const controller = new AbortController();
+    const source = new MemorySftpFs();
+    source.file('/s', 'new');
+    const target = new MemorySftpFs();
+    target.file('/dest', 'old');
+    const old = target.nodes.get('/dest')!;
+    old.metadata.mode = 0o751;
+    const create = target.createExclusive.bind(target);
+    target.createExclusive = async value => ({
+      ...await create(value),
+      chmod: async (mode: number) => {
+        if (fault === 'denied') throw Object.assign(new Error('denied'), { code: 3 });
+        if (fault === 'ignored') return; // success without applying the requested mode
+        target.nodes.get(value)!.metadata.mode = mode;
+        if (fault === 'changed') old.metadata.mode = 0o700;
+        if (fault === 'cancel') controller.abort();
+      }
+    });
+    const plan = await planTransfer(source, target, '/s', '/dest', overwrite, TRANSFER_LIMITS, controller.signal);
+    const result = await runTransfer(source, target, plan, overwrite, fault, TRANSFER_LIMITS, controller.signal);
+    assert.equal(result.phase, fault === 'cancel' ? 'cancelled' : 'failed');
+    if (fault === 'changed') assert.equal(result.error?.code, 'PATH_CHANGED');
+    assert.equal(result.filesCommitted, 0);
+    assert.equal(target.nodes.get('/dest'), old);
+    assert.equal(target.content('/dest'), 'old');
+    assert.equal(old.metadata.mode, fault === 'changed' ? 0o700 : 0o751);
+    assert.equal(result.cleanup.complete, true);
+    assert.deepEqual([...target.nodes.keys()], ['/', '/dest']);
+  }
+});
 
 test('observed target metadata change during verifyEntry stops transfer with PATH_CHANGED (overwrite)', async () => {
   const source = new HookedMemoryFs();

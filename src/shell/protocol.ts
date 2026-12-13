@@ -77,7 +77,8 @@ export function parseMarker(data: string, nonce: string): ShellMarker | null {
       const sequence = parseSequence(parts[3]);
       if (sequence === null || (parts[5] !== '0' && parts[5] !== '1')) return null;
       const raw = parts[4];
-      if (raw === undefined || raw === '') return null;
+      // Number() alone would accept whitespace or exponent notation as a successful exit.
+      if (raw === undefined || !/^[0-9]+$/.test(raw)) return null;
       const exitCode = Number(raw);
       if (!Number.isInteger(exitCode) || exitCode < 0) return null;
       // Retain the existing non-negative integral status semantics; sequence

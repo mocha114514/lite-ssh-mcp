@@ -1,13 +1,13 @@
-/** IND/NEL must record a line ending only when the native terminal advances. */
+/** Native indexing must preserve readable rows and only record real line endings. */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ParsedLine } from '../src/core/types.js';
 import { ScreenModel } from '../src/terminal/screen.js';
 
-function fixture() {
+function fixture(rows = 3) {
   const lines: ParsedLine[] = [];
   const model = new ScreenModel({
-    nonce: 'index-regression', cols: 80, rows: 3,
+    nonce: 'index-regression', cols: 80, rows,
     onLine: line => lines.push(line),
   });
   return {
@@ -15,6 +15,71 @@ function fixture() {
     body: () => lines.map(line => line.text + (line.newline ? '\n' : '')).join(''),
   };
 }
+
+for (const alternate of [false, true]) {
+  const enter = alternate ? '\x1b[?1049h' : '';
+  test('LF below a short region preserves the last row without a false newline, ALT=' + alternate, async () => {
+    for (const [first, rest, expected] of [
+      ['失败\r\n成功', '', '失败成功'],
+      ['失败\r', '\n失败', '失败失败'],
+      ['ABC\nDEF', '', 'ABCDEF'],
+    ] as const) {
+      const f = fixture();
+      try {
+        await f.model.write(enter + '\x1b[1;2r\x1b[3;1H' + first);
+        if (rest) await f.model.write(rest);
+        f.model.flushLine();
+        assert.equal(f.body(), expected);
+        assert.equal(f.model.snapshot().cursor.y, 2);
+      } finally { f.model.dispose(); }
+    }
+  });
+
+  test('RI then CR redraw invalidates only the rewritten row, ALT=' + alternate, async () => {
+    const wrapped = 'A'.repeat(80);
+    for (const [input, expected] of [
+      ['\x1b[2;1HABC\x1bM\rXYZ\x1b[B', 'ABCXYZ'],
+      // Redraw identical glyphs on the continuation. Neither its unchanged
+      // wrapped prefix nor the revisited third row is new output.
+      [wrapped + 'XYZ\x1b[3;1HABC\x1bM\rXYZ\x1b[B', wrapped + 'XYZABCXYZ'],
+    ] as const) {
+      const f = fixture();
+      try {
+        await f.model.write(enter + input);
+        f.model.flushLine();
+        assert.equal(f.body(), expected);
+      } finally { f.model.dispose(); }
+    }
+  });
+
+  test('RI retains an unflushed row even when it scrolls completely away, ALT=' + alternate, async () => {
+    const f = fixture();
+    try {
+      await f.model.write(enter + '失败' + '\x1bM'.repeat(3) + '\x1b[1G成功');
+      f.model.flushLine();
+      assert.equal(f.body(), '失败成功');
+      assert.deepEqual(f.model.snapshot().lines, ['成功', '', '']);
+    } finally { f.model.dispose(); }
+  });
+}
+
+test('LF arriving at the last row from above still ends the old line below a short region', async () => {
+  const f = fixture(4);
+  try {
+    await f.model.write('\x1b[1;2r\x1b[3;1HABC\r\nDEF');
+    f.model.flushLine();
+    assert.equal(f.body(), 'ABC\nDEF');
+  } finally { f.model.dispose(); }
+});
+
+test('RI away from the top margin preserves the row before moving up, without a line break', async () => {
+  const f = fixture();
+  try {
+    await f.model.write('\x1b[2;1HABC\x1bM\x1b[1GXYZ\x1b[B');
+    f.model.flushLine();
+    assert.equal(f.body(), 'ABCXYZ');
+  } finally { f.model.dispose(); }
+});
 
 for (const final of ['D', 'E']) {
   for (const alternate of [false, true]) {

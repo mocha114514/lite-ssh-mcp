@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { constants, promises as fs, type BigIntStats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { LiteSshError } from '../core/errors.js';
@@ -82,7 +83,14 @@ export async function readConfigurationText(target: string): Promise<string> {
     const named = await fs.lstat(target, { bigint: true });
     validate(named);
     if (!unchanged(after, named)) throw changed();
-    text = bytes.subarray(0, length).toString('utf8');
+    // Validate the complete byte sequence before decoding: a literal U+FFFD is
+    // valid, but a replacement introduced here could be persisted on pin update.
+    // Keep the BOM for parseJsonStrict and count it against the same byte limit.
+    const content = bytes.subarray(0, length);
+    if (!isUtf8(content)) {
+      throw new LiteSshError('CONFIG_INVALID', 'The configuration is not valid UTF-8.');
+    }
+    text = content.toString('utf8');
   } catch (error) {
     failure = safe(error);
   } finally {

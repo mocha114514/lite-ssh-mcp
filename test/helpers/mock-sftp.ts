@@ -249,6 +249,18 @@ export function attachMockSftp(
           await send(packet(105, uint32(id), attributes(value)));
           break;
         }
+        case 10: { // FSETSTAT: accept permissions alone, on our exclusive output handle only.
+          const handle = getHandle(reader);
+          const flags = reader.uint32();
+          const mode = reader.uint32();
+          reader.end();
+          if (handle.kind !== 'file' || !handle.exclusiveCreate || flags !== 4 || mode > 0o777) {
+            throw new Error('Bad synthetic FSETSTAT');
+          }
+          await handle.file.chmod(mode);
+          await status(id, 0);
+          break;
+        }
         case 7:
         case 17: {
           const value = await nativePath(reader.string(), type === 17);

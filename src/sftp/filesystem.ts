@@ -20,6 +20,8 @@ export interface ReadHandle {
 export interface WriteHandle {
   stat(): Promise<Metadata>;
   write(buffer: Buffer, length: number, position: number): Promise<void>;
+  /** Change only the open temporary, never a path. Required for differing POSIX replacement modes. */
+  chmod?(mode: number): Promise<void>;
   close(): Promise<void>;
 }
 

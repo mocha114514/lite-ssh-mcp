@@ -66,7 +66,7 @@ export async function planTransfer(
   };
   const targetFiles = new Map<string, PlannedEntry>();
   const fileCopies = new Map<string, number>();
-  const targetKinds = new Map<string, string>();
+  const targetEntries = new Map<string, PlannedEntry>();
   const directories = new Set<string>();
   const addIssue = (issue: TransferIssue): void => { budget.retain(issue); plan.issues.push(issue); };
   const retainResolvedGuard = (fs: TransferFileSystem, map: Map<string, PathGuard>, guard: PathGuard): PathGuard => {
@@ -169,11 +169,22 @@ export async function planTransfer(
         }
       }
       const key = targetFs.key(target.actualPath);
-      const previousKind = targetKinds.get(key);
-      if (previousKind && previousKind !== kind) {
+      const sameSource = (other: PlannedEntry): boolean => other.source.identity && entry.source.identity
+        ? other.source.identity === entry.source.identity
+        : sourceFs.key(other.actualSourcePath) === sourceKey;
+      const first = targetEntries.get(key);
+      if (!first) {
+        targetEntries.set(key, entry);
+      } else if (first.kind !== kind) {
         addIssue({ code: 'PATH_MAPPING_CONFLICT', sourcePath: logicalSource, targetPath: logicalTarget, actualPath: target.actualPath });
+      } else if (kind === 'directory' && policies.conflictPolicy === 'overwrite_merge_off' && !sameSource(first)) {
+        // Two distinct directories can collide even on an initially empty
+        // target (e.g. A/a on Windows). Deduplicating mkdir is not consent to merge.
+        addIssue({
+          code: 'PATH_MAPPING_CONFLICT', sourcePath: logicalSource, otherSourcePath: first.sourcePath,
+          targetPath: logicalTarget, actualPath: target.actualPath
+        });
       }
-      targetKinds.set(key, kind);
       if (kind === 'file') {
         if (!Number.isSafeInteger(entry.source.size) || entry.source.size < 0) {
           throw new LiteSshError('RESOURCE_LIMIT', 'The file-size precision budget was exceeded.');
@@ -185,10 +196,7 @@ export async function planTransfer(
           fileKeys.push(`\0identity:${target.metadata.identity}`);
         }
         const previous = fileKeys.map(fileKey => targetFiles.get(fileKey)).find(value => value !== undefined);
-        const sameSource = previous && (previous.source.identity && entry.source.identity
-          ? previous.source.identity === entry.source.identity
-          : sourceFs.key(previous.actualSourcePath) === sourceKey);
-        if (previous && !sameSource) {
+        if (previous && !sameSource(previous)) {
           addIssue({ code: 'PATH_MAPPING_CONFLICT', sourcePath: logicalSource, otherSourcePath: previous.sourcePath, targetPath: logicalTarget, actualPath: target.actualPath });
         } else {
           // Only the same publication name/key is shared. Equal target inode

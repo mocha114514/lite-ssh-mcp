@@ -202,7 +202,12 @@ export class RemoteFileSystem implements TransferFileSystem {
           finish(new LiteSshError(error.code, error.message, { ...error.details, effectPossible: writes }));
         } else { finish(error); }
       };
-      const timer = setTimeout(() => fail(new LiteSshError('SFTP_REQUEST_TIMEOUT', 'An SFTP operation did not settle; its effects will not be guessed or replayed.')), this.timeoutMs);
+      // A timeout stops dispatch on this channel only. Reject every in-flight
+      // operation through its own fail hook (including uncertain writes); only
+      // actual channel/parent closure can subsequently release the reservation.
+      const timer = setTimeout(() => this.failPending(new LiteSshError(
+        'SFTP_REQUEST_TIMEOUT', 'An SFTP operation did not settle; its effects will not be guessed or replayed.'
+      )), this.timeoutMs);
       this.pending.add(fail);
       try {
         invoke((error, result) => {
@@ -265,7 +270,13 @@ export class RemoteFileSystem implements TransferFileSystem {
           );
         }
       }
-    } finally { await this.request<void>(done => this.channel.close(handle, error => done(error, undefined))); }
+    } finally {
+      // Once the channel is unusable, disposal owns all remaining handles.
+      // A CLOSE per ancestor would mask the original error during unwinding.
+      if (!this.unusable) {
+        await this.request<void>(done => this.channel.close(handle, error => done(error, undefined)));
+      }
+    }
   }
   mkdir(value: string): Promise<void> {
     return this.request(done => this.channel.mkdir(value, { mode: 0o700 }, error => done(error, undefined)), true);
@@ -279,6 +290,7 @@ export class RemoteFileSystem implements TransferFileSystem {
         else done(error, length);
       })),
       write: (buffer, length, position) => this.request<void>(done => this.channel.write(handle, buffer, 0, length, position, error => done(error, undefined)), true),
+      chmod: mode => this.request<void>(done => this.channel.fchmod(handle, mode, error => done(error, undefined)), true),
       close: () => this.request<void>(done => this.channel.close(handle, error => done(error, undefined)))
     };
   }

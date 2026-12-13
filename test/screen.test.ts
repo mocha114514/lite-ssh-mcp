@@ -405,6 +405,62 @@ test('captures a single line longer than the scrollback without loss', async () 
   h.model.dispose();
 });
 
+for (const alternate of [false, true]) {
+  test('split wide rewrite keeps the screen live and commits at the old display edge, ALT=' + alternate, async () => {
+    const h = harness();
+    try {
+      const screen = await h.model.write((alternate ? '\x1b[?1049h' : '') + '失败\r成');
+      assert.equal(screen.lines[0], '成败');
+      assert.equal(screen.cursor.x, 2); // Two columns, not the end of the two-character old row.
+      assert.deepEqual(h.lines.map(line => line.text), ['失败']);
+      await h.model.write('功');
+      assert.deepEqual(h.lines.map(line => line.text), ['失败', '成功']); // No explicit flush.
+    } finally { h.model.dispose(); }
+  });
+}
+
+test('progress redraws keep the exact 1000-code-point body across UTF-8 and CR splits', async () => {
+  const prefix = 'x'.repeat(986) + '\r\n';
+  const bytes = Buffer.from('下载 10%\r下载 20%\r\n');
+  const expected = 'x'.repeat(986) + '\n下载 10%下载 20%\n';
+  for (const parts of [[bytes], Array.from(bytes, byte => Buffer.from([byte]))]) {
+    const h = harness();
+    try {
+      await h.model.write(prefix);
+      for (const part of parts) await h.model.write(part);
+      const body = h.lines.map(line => line.text + (line.newline ? '\n' : '')).join('');
+      assert.equal(body, expected);
+      assert.equal([...body].length, 1000);
+    } finally { h.model.dispose(); }
+  }
+});
+
+test('a split BS rewrite keeps the unchanged prefix but not a transient suffix', async () => {
+  const h = harness();
+  try {
+    await h.model.write('ABCDE\b\b\bX');
+    await h.model.write('YZ');
+    assert.deepEqual(h.lines.map(line => line.text), ['ABCDE', 'ABXYZ']);
+  } finally { h.model.dispose(); }
+});
+
+test('real boundaries settle a short rewrite with the remaining old cells exactly once', async () => {
+  const end = createShellMarkers(NONCE, 1).end(0, true);
+  for (const boundary of ['', '\r\n', '\rNEW', '\x1b[?1049h', end]) {
+    const h = harness();
+    try {
+      await h.model.write('ABC\rX');
+      if (boundary) await h.model.write(boundary);
+      else h.model.flushLine();
+      if (boundary === end) assert.deepEqual(h.events.slice(-2), ['line:XBC:true', 'marker:end']);
+      const expected = boundary === '\rNEW' ? ['ABC', 'XBC', 'NEW'] : ['ABC', 'XBC'];
+      assert.deepEqual(h.lines.map(line => line.text), expected);
+      h.model.flushLine();
+      assert.deepEqual(h.lines.map(line => line.text), expected);
+    } finally { h.model.dispose(); }
+  }
+});
+
 test('a CR overwrite keeps the old text and the final readable text', async () => {
   const h = harness();
   await h.model.write('abc\rXY\r\n');

@@ -23,6 +23,39 @@ function aliases() {
   return { source, target };
 }
 
+test('casefold directory collisions need merge consent unless both names resolve to one source', async () => {
+  for (const scenario of ['distinct', 'authorized', 'alias']) {
+    const source = new MemoryTransferFileSystem('posix', false);
+    source.directory('/s');
+    source.directory('/s/A');
+    source.file('/s/A/one', 'one');
+    if (scenario === 'alias') source.symlink('/s/a', 'A');
+    else {
+      source.directory('/s/a');
+      source.file('/s/a/two', 'two');
+    }
+    const target = new MemoryTransferFileSystem('windows');
+    const policies: TransferPolicies = scenario === 'authorized' ? { ...off, conflictPolicy: 'overwrite_merge_on' } : off;
+    const plan = await planTransfer(source, target, '/s', 'C:\\parent\\dest', policies, TRANSFER_LIMITS, signal());
+    assert.equal(plan.planningComplete, true);
+    if (scenario === 'distinct') {
+      assert.ok(plan.issues.some(issue => issue.code === 'PATH_MAPPING_CONFLICT' &&
+        issue.sourcePath === '/s/a' && issue.otherSourcePath === '/s/A'));
+      await assert.rejects(runTransfer(source, target, plan, policies, scenario, TRANSFER_LIMITS, signal()), { code: 'PLAN_BLOCKED' });
+      assert.deepEqual(target.mutations, []);
+      continue;
+    }
+    assert.deepEqual(plan.issues, []);
+    const result = await runTransfer(source, target, plan, policies, scenario, TRANSFER_LIMITS, signal());
+    assert.equal(result.phase, 'completed');
+    assert.equal(result.directoriesCreated, 3); // implicit parent, dest and A
+    const directories = plan.entries.filter(entry => entry.kind === 'directory');
+    assert.deepEqual(directories.map(entry => result.results.get(entry)?.state), ['directory_created', 'directory_created', 'merged']);
+    assert.equal(target.text('C:\\parent\\dest\\A\\one'), 'one');
+    if (scenario === 'authorized') assert.equal(target.text('C:\\parent\\dest\\A\\two'), 'two');
+  }
+});
+
 test('F10 casefold path comparison never schedules mkdir for a target file leaf', async () => {
   const { source, target } = aliases();
   const plan = await planTransfer(source, target, '/remote', 'C:\\inbox', off, TRANSFER_LIMITS, signal());
@@ -134,6 +167,17 @@ test('F10 shared logical mappings complete without a second create-only publicat
   assert.equal(result.filesCommitted, 1);
   assert.equal(result.bytesCommitted, 7);
   assert.equal(target.commits, 1);
+});
+
+test('a Windows target does not require POSIX chmod even when its old mode differs', async () => {
+  const { source, target } = aliases();
+  target.file('C:\\dest', 'old');
+  target.nodes.get(target.key('C:\\dest'))!.metadata.mode = 0o100444;
+  const policies = { ...off, conflictPolicy: 'overwrite_merge_on' } as const;
+  const plan = await planTransfer(source, target, '/remote/A', 'C:\\dest', policies, TRANSFER_LIMITS, signal());
+  const result = await runTransfer(source, target, plan, policies, 'windows', TRANSFER_LIMITS, signal());
+  assert.equal(result.phase, 'completed');
+  assert.equal(target.text('C:\\dest'), 'payload');
 });
 
 test('F10 actual Windows default-casefold target has one committed file for both source aliases', {

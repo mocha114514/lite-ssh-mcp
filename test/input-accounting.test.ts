@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import { test } from 'node:test';
 import type { Client, ClientChannel } from 'ssh2';
 import { ReadableRecorder } from '../src/cache/recorder.js';
@@ -18,7 +18,8 @@ const PAYLOAD = 'owned_literal_not_for_step_metadata';
 const RAW_ERROR = 'owned_native_error_not_for_public_projection';
 
 /** A real local Writable queue, not a real SSH or remote-delivery proof. */
-class AccountingChannel extends PassThrough {
+class AccountingChannel extends Writable {
+  readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
   readonly outbound: string[] = [];
   hold = false;
@@ -26,7 +27,16 @@ class AccountingChannel extends PassThrough {
   onInput: (() => void) | undefined;
   held: ((error?: Error | null) => void) | undefined;
 
-  constructor() { super({ highWaterMark: 1, autoDestroy: false }); }
+  constructor() {
+    super({ highWaterMark: 1, autoDestroy: false });
+    // Keep native write errors and backpressure, but don't let a failed
+    // Transform suppress stdout EOF. Only the independent reader signals end.
+    this.stdout.on('data', (chunk: Buffer) => this.emit('data', chunk));
+    this.stdout.once('end', () => this.emit('end'));
+  }
+
+  pause(): this { this.stdout.pause(); return this; }
+  resume(): this { this.stdout.resume(); return this; }
 
   override _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
     this.outbound.push(chunk.toString('utf8'));
@@ -46,7 +56,7 @@ class AccountingChannel extends PassThrough {
   close(): void {
     this.release();
     this.end();
-    this.push(null); // Input errors must not leave the independent readable side without EOF.
+    this.stdout.end();
     this.stderr.end();
     this.emit('close');
   }
@@ -96,11 +106,11 @@ async function fixture() {
     await until(() => channel.outbound.join('').includes(';STTY'), 'probe');
     const nonce = /LSSH;([A-Za-z0-9_.-]+);STTY/.exec(channel.outbound.join(''))?.[1];
     assert.ok(nonce);
-    channel.push(Buffer.from(
+    channel.stdout.write(Buffer.from(
       encodeMarkerOsc(nonce, 'STTY;0:0:0:0') + encodeMarkerOsc(nonce, 'PROBE;bash'),
     ));
     await until(() => channel.outbound.join('').includes('__lssh_'), 'bootstrap');
-    channel.push(Buffer.from(encodeMarkerOsc(nonce, 'READY;bash')));
+    channel.stdout.write(Buffer.from(encodeMarkerOsc(nonce, 'READY;bash')));
     return { session: await opening, nonce };
   };
   let initialized: Awaited<ReturnType<typeof initialize>>;
@@ -161,14 +171,9 @@ async function fixture() {
         try { await action(); } catch (error) { failures.push(error); }
       };
       await attempt(async () => {
-        const closing = session.close();
-        // A failed writable half need not run Transform._final. Supply the
-        // independent fixture EOF after closing starts, and consume that EOF.
-        channel.push(null);
-        channel.stderr.end();
-        channel.resume();
-        channel.stderr.resume();
-        const result = await closing;
+        const result = await session.close();
+        assert.equal(channel.stdout.readableEnded, true);
+        assert.equal(channel.stderr.readableEnded, true);
         assert.equal(result.ok, true);
         assert.equal(result.remoteChannelCleanupConfirmed, true);
       });

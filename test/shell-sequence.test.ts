@@ -180,6 +180,15 @@ test('wire rejects missing/out-of-range sequence, wrong field counts and invalid
   }
 });
 
+test('END status must be decimal digits, not another Number() spelling of success', () => {
+  for (const raw of [' ', ' 0', '0 ', '0e0', '1e-999', '0.0', '+0', '-0', '0x0']) {
+    assert.equal(parseMarker(`LSSH;${NONCE};END;1;${raw};1`, NONCE), null, raw);
+  }
+  assert.deepEqual(parseMarker(`LSSH;${NONCE};END;1;00512;1`, NONCE), {
+    nonce: NONCE, kind: 'end', sequence: 1, exitCode: 512, hookHealthy: true,
+  });
+});
+
 test('wire range endpoints retain decimal values without a new status cap or leading-zero ban', () => {
   assert.deepEqual(parseMarker(`LSSH;${NONCE};BEGIN;0001`, NONCE), {
     nonce: NONCE, kind: 'begin', sequence: 1,

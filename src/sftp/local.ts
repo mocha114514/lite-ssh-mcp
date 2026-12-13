@@ -59,6 +59,7 @@ class LocalHandle implements ReadHandle, WriteHandle {
       offset += bytesWritten;
     }
   }
+  chmod(mode: number): Promise<void> { return this.handle.chmod(mode); }
   close(): Promise<void> { return this.handle.close(); }
 }
 

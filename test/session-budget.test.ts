@@ -217,9 +217,10 @@ test('F13 public resizes bound queued work and reject overflow before an extra w
   try {
     await f.blockDisk();
     const work = Array.from({ length: LIMIT }, (_, index) => resize(f, index));
-    await until(() => f.activeHandlers() === LIMIT && f.channel.windows.length === 1, '64 queued resizes');
+    // Resizes serialize: the first waits for the pre-window flush, the rest queue behind it.
+    await until(() => f.activeHandlers() === LIMIT && f.flushWaiters() === 1, '64 queued resizes');
     await expectLimit(resize(f));
-    assert.equal(f.channel.windows.length, 1);
+    assert.equal(f.channel.windows.length, 0);
     f.release();
     assert.ok((await Promise.all(work)).every(result => result.ok === true));
     assert.equal(f.channel.windows.length, LIMIT);
@@ -250,10 +251,12 @@ test('F13 a full resize queue also blocks new writes without consuming a write o
   try {
     await f.blockDisk();
     const work = Array.from({ length: LIMIT }, (_, index) => resize(f, index));
-    await until(() => f.activeHandlers() === LIMIT && f.channel.windows.length === 1, 'full resize queue');
+    await until(() => f.activeHandlers() === LIMIT && f.flushWaiters() === 1, 'full resize queue');
     await expectLimit(write(f));
+    assert.equal(f.channel.windows.length, 0);
     f.release();
-    await Promise.all(work);
+    assert.ok((await Promise.all(work)).every(result => result.ok === true));
+    assert.equal(f.channel.windows.length, LIMIT);
     assert.equal((await write(f)).ok, true);
   } finally { await f.close(); }
 });
@@ -283,15 +286,19 @@ test('F13 cancelled resize observations do not borrow back queued physical windo
     const work = controllers.map((controller, index) => f.call('resize', {
       cols: index % 2 ? 3 : 2, rows: index % 2 ? 3 : 2
     }, controller.signal).catch(error => error));
-    await until(() => f.activeHandlers() === LIMIT && f.channel.windows.length === 1, '64 cancellable resizes');
+    await until(() => f.activeHandlers() === LIMIT && f.flushWaiters() === 1, '64 cancellable resizes');
+    assert.equal(f.channel.windows.length, 0);
     for (const controller of controllers) controller.abort();
     await Promise.all(work);
     await expectLimit(resize(f));
     await expectLimit(write(f));
+    assert.equal(f.flushWaiters(), 1);
+    assert.equal(f.channel.windows.length, 0);
     f.release();
-    await until(() => f.activeHandlers() === 0, 'cancelled resize retirement');
+    await until(() => f.activeHandlers() === 0 && f.channel.windows.length === LIMIT, 'cancelled resize retirement');
     assert.equal(f.channel.windows.length, LIMIT);
     assert.equal((await resize(f)).ok, true);
+    assert.equal(f.channel.windows.length, LIMIT + 1);
   } finally { await f.close(); }
 });
 

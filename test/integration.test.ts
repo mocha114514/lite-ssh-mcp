@@ -241,10 +241,63 @@ test('MCP registers all thirteen V2 tools; schemas reject removed view/username 
     assert.equal(invalid.isError, true);
     const result = await client.callTool({ name: 'lite_ssh_terminal_write', arguments: { ip: target.ip, port: target.port, codename: 'mcp_main', actions: command('emit small') } });
     assert.equal((result.structuredContent as Record<string, unknown>).state, 'command_completed');
+    const read = await client.callTool({
+      name: 'lite_ssh_terminal_read',
+      arguments: { ip: target.ip, port: target.port, codename: 'mcp_main' }
+    });
+    const [block] = read.content as Array<{ type: string; text: string }>;
+    assert.ok(block && block.type === 'text');
+    assert.match(block.text, /; currentRound=null; lastCompletedRound=R1 \(exitCode=0, commandStarted=true\)\n/);
     await client.callTool({ name: 'lite_ssh_terminal_close', arguments: { ip: target.ip, port: target.port, codename: 'mcp_main' } });
   } finally { await client.close(); await app.close(); await ssh.close(); }
 });
 
+
+test('MCP screen text keeps previous exit facts separate from the current round', async t => {
+  const app = createApplication({ configPath: fixtureRoot('mcp-text', 'unused.json') });
+  const client = new Client({ name: 'screen-text-fixture', version: '1' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const screen = { cursor: { x: 2, y: 1 }, lines: ['  first ', '', '末行', ''] };
+  const base = { ok: true, state: 'open', cachePath: 'fixture.log', screen };
+  const last = { round: 'R7', exitCode: 2, output: 'previous output' };
+
+  // Only the terminal snapshot is synthetic. Check the actual tool response,
+  // including blank lines, trailing spaces and the untouched structured data.
+  let snapshot: Record<string, unknown>;
+  t.mock.method(app.terminals, 'read', async () => snapshot);
+  const check = async (facts: Record<string, unknown>, expected: string): Promise<void> => {
+    snapshot = { ...base, ...facts };
+    const reply = await client.callTool({
+      name: 'lite_ssh_terminal_read',
+      arguments: { ip: '192.0.2.10', port: 22, codename: 'text_fixture' }
+    });
+    assert.deepEqual(reply.structuredContent, snapshot);
+    assert.deepEqual(reply.content, [{
+      type: 'text',
+      text: `open; cache=fixture.log; cursor={"x":2,"y":1}; ${expected}\n  first \n\n末行\n`
+    }]);
+  };
+
+  try {
+    await app.server.connect(serverTransport);
+    await client.connect(clientTransport);
+    await check(
+      { currentRound: null, lastCompletedRound: null },
+      'currentRound=null; lastCompletedRound=null'
+    );
+    await check(
+      { currentRound: 'R8', lastCompletedRound: { ...last, commandStarted: false } },
+      'currentRound=R8; lastCompletedRound=R7 (exitCode=2, commandStarted=false)'
+    );
+    await check(
+      { currentRound: null, lastCompletedRound: { ...last, commandStartUnknown: true }, completionOwnership: 'unknown' },
+      'currentRound=null; lastCompletedRound=R7 (exitCode=2, commandStarted=unknown); completionOwnership=unknown'
+    );
+  } finally {
+    await client.close();
+    await app.close();
+  }
+});
 
 test('R01 initial public-read failure closes the already-open PTY and cache', { timeout: 15_000 }, async t => {
   const { ssh, app, root, target } = await fixture(true);

@@ -134,6 +134,33 @@ test('lost exclusive OPEN reports attempted temporary name without guessing owne
   assert.equal(await fs.dispose(), true);
 });
 
+test('a timeout accounts for pending handle writes, without disabling another channel', async () => {
+  const handle = Buffer.from('temporary');
+  const changes: Array<[Buffer, number]> = [];
+  const channel = Object.assign(new Channel(), {
+    open(...args: unknown[]) {
+      const done = args.at(-1) as (error: undefined, handle: Buffer) => void;
+      done(undefined, handle);
+    },
+    fchmod(value: Buffer, mode: number) { changes.push([value, mode]); } // no ACK
+  });
+  const fs = remote(channel);
+  const sibling = remote(new Channel());
+  try {
+    const output = await fs.createExclusive('/temp');
+    await Promise.all([
+      assert.rejects(fs.lstat('/pending'), { code: 'SFTP_REQUEST_TIMEOUT' }),
+      assert.rejects(output.chmod!(0), { code: 'SFTP_REQUEST_TIMEOUT', details: { effectPossible: true } })
+    ]);
+    assert.deepEqual(changes, [[handle, 0]]);
+    assert.equal(fs.effectUnknown, true);
+    await assert.rejects(fs.checkCommit(false), { code: 'CONNECTION_LOST' });
+    assert.equal(channel.probes.length, 0);
+    await sibling.checkCommit(false);
+    assert.equal(sibling.effectUnknown, false);
+  } finally { await Promise.all([fs.dispose(), sibling.dispose()]); }
+});
+
 test('publication preflight uses identical names and caches each independent capability', async () => {
   const channel = new Channel();
   const fs = remote(channel);
@@ -260,6 +287,30 @@ test('unbounded empty READDIR replies fail explicitly instead of fabricating com
   } finally {
     await fs.dispose();
   }
+});
+
+test('a nested READDIR timeout preserves its error and stops dispatch without claiming physical close', async () => {
+  const channel = new DirectoryChannel([['sub'], ['sub']]);
+  const reply = channel.readdir.bind(channel);
+  channel.readdir = (handle, done) => {
+    if (channel.reads < 2) reply(handle, done);
+    else channel.reads++; // stall with three directory handles open
+  };
+  const fs = new RemoteFileSystem(channel as unknown as SFTPWrapper, 25, 25);
+  let closed = false;
+  void fs.whenClosed.then(() => { closed = true; });
+  const walk = async (directory: string): Promise<void> => {
+    for await (const child of fs.entries(directory)) await walk(directory + '/' + child);
+  };
+  try {
+    await assert.rejects(walk('/tree'), { code: 'SFTP_REQUEST_TIMEOUT' });
+    assert.equal(channel.reads, 3);
+    assert.equal(channel.closes, 0);
+    await assert.rejects(fs.lstat('/tree'), { code: 'CONNECTION_LOST' });
+    assert.equal(fs.effectUnknown, false);
+    assert.equal(closed, false);
+  } finally { await fs.dispose(); }
+  assert.equal(closed, true);
 });
 
 test('disposing during directory enumeration rejects its pending read without dispatching a new handle close', async () => {

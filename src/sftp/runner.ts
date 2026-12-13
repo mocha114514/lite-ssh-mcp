@@ -36,6 +36,29 @@ function selected(map: Map<string, PathGuard>, keys: string[]): PathGuard[] {
   return keys.map(key => map.get(key)!);
 }
 
+/** Apply only the original target's rwx, never its special bits or the source mode.
+ * The final write stat doubles as the no-op check, including for mode 0000. */
+async function preservePermissions(
+  output: WriteHandle,
+  temporary: Metadata,
+  original: Metadata,
+  signal: AbortSignal
+): Promise<Metadata> {
+  const permissions = original.mode & 0o777;
+  if ((temporary.mode & 0o7777) === permissions) return temporary;
+  checkCancelled(signal);
+  if (!output.chmod) {
+    throw new LiteSshError('FILE_IO_FAILED', 'The temporary handle cannot preserve target permissions.');
+  }
+  await output.chmod(permissions);
+  const updated = await output.stat();
+  const expected = { ...temporary, mode: (temporary.mode & ~0o7777) | permissions };
+  if (!sameMetadata(expected, updated)) {
+    throw new LiteSshError('FILE_IO_FAILED', 'The temporary file or its permissions did not match after chmod.');
+  }
+  return updated;
+}
+
 /** File-level atomic publication, not a directory-wide transaction or rollback. */
 export async function runTransfer(
   sourceFs: TransferFileSystem,
@@ -55,10 +78,17 @@ export async function runTransfer(
     bytesTransferred: 0, bytesCommitted: 0,
     results: new Map(), cleanup: { complete: true, residualPaths: [], possibleResidualPaths: [], outcomeUnknown: false }
   };
+  const directoryEntries = new Map<string, PlannedEntry>();
   const copyGroups = new Map<PlannedEntry, PlannedEntry[]>();
   for (let index = 0; index < plan.entries.length; index++) {
     const entry = plan.entries[index]!;
-    if (entry.kind !== 'file') continue;
+    if (entry.kind === 'directory') {
+      // Only the first logical mapping owns a physical mkdir. Other aliases
+      // merge into it; implicit parents have no corresponding result row.
+      const key = targetFs.key(entry.actualTargetPath);
+      if (!directoryEntries.has(key)) directoryEntries.set(key, entry);
+      continue;
+    }
     const copyIndex = entry.sharedCopyIndex ?? index;
     const representative = plan.entries[copyIndex];
     const sameSource = representative && (representative.source.identity && entry.source.identity
@@ -100,6 +130,7 @@ export async function runTransfer(
     for (const member of copyGroups.get(entry) ?? [entry]) await verifyEntry(member);
   };
   const cleanupTemporary = async (entry: PlannedEntry, temporary: string, expected?: Metadata): Promise<void> => {
+    let verified = false;
     try {
       // Cleanup must recheck the retained ancestor/link boundary too. Remote
       // v3 metadata has no inode: matching a file stat through a substituted
@@ -108,21 +139,26 @@ export async function runTransfer(
         .filter(guard => targetFs.key(guard.path) !== targetFs.key(entry.actualTargetPath));
       try { await assertGuards(targetFs, boundary, false, new AbortController().signal); }
       catch {
-        outcome.cleanup.outcomeUnknown = true;
         throw new LiteSshError('TEMP_BOUNDARY_CHANGED', 'The temporary parent boundary changed; no redirected name was deleted.');
       }
       const current = await targetFs.lstat(temporary);
       if (!current) return;
       if (!expected || !sameMetadata(expected, current)) {
-        outcome.cleanup.outcomeUnknown = true;
         throw new LiteSshError('TEMP_IDENTITY_CHANGED', 'The owned temporary could not be safely identified for removal.');
       }
+      verified = true;
       await targetFs.unlink(temporary);
     } catch (error) {
+      const failure = fileError(error);
       outcome.cleanup.complete = false;
-      if (outcome.cleanup.outcomeUnknown) outcome.cleanup.possibleResidualPaths.push(temporary);
-      else outcome.cleanup.residualPaths.push(temporary);
-      throw new LiteSshError('TEMP_CLEANUP_FAILED', 'An owned temporary could not be removed. Its exact residual path is reported.', { reason: fileError(error).code });
+      // A pre-unlink observation is not proof of a residual after a lost ACK.
+      if (!verified || failure.details.effectPossible === true || failure.code === 'SFTP_OUTCOME_UNKNOWN') {
+        outcome.cleanup.outcomeUnknown = true;
+        outcome.cleanup.possibleResidualPaths.push(temporary);
+      } else {
+        outcome.cleanup.residualPaths.push(temporary);
+      }
+      throw new LiteSshError('TEMP_CLEANUP_FAILED', 'Temporary cleanup could not be confirmed.', { reason: failure.code });
     }
   };
 
@@ -146,10 +182,13 @@ export async function runTransfer(
         current = parent;
       }
       await assertGuards(targetFs, guards, false, signal);
+      checkCancelled(signal);
       await targetFs.mkdir(directory); // Non-recursive and exclusive; races fail.
       // The acknowledgement already confirms a mutation. Publish that fact
       // before the fallible post-check; a later disconnect cannot erase it.
       outcome.directoriesCreated++;
+      const entry = directoryEntries.get(targetFs.key(directory));
+      if (entry) outcome.results.set(entry, { state: 'directory_created', bytesTransferred: 0 });
       report();
       const created = await targetFs.lstat(directory);
       if (created?.kind !== 'directory') throw new LiteSshError('PATH_CHANGED', 'A newly created directory changed type.');
@@ -159,8 +198,10 @@ export async function runTransfer(
       checkCancelled(signal);
       await verifyCopy(entry);
       if (entry.kind === 'directory') {
-        outcome.results.set(entry, { state: plan.directories.includes(entry.actualTargetPath) ? 'directory_created' : 'merged', bytesTransferred: 0 });
-        report();
+        if (!outcome.results.has(entry)) {
+          outcome.results.set(entry, { state: 'merged', bytesTransferred: 0 });
+          report();
+        }
         continue;
       }
       if (entry.sharedCopyIndex !== undefined) {
@@ -198,7 +239,7 @@ export async function runTransfer(
         checkCancelled(signal);
         output = await targetFs.createExclusive(temporary);
         acquired = true;
-          temporaryMetadata = await output.stat();
+        temporaryMetadata = await output.stat();
         let position = 0;
         for (;;) {
           checkCancelled(signal);
@@ -221,10 +262,19 @@ export async function runTransfer(
         if (temporaryMetadata.kind !== 'file' || temporaryMetadata.size !== position) {
           throw new LiteSshError('FILE_IO_FAILED', 'The temporary file did not have the written size.');
         }
-        await output.close();
+        const original = plan.targetGuards.get(targetFs.key(entry.actualTargetPath))?.metadata;
+        if (targetFs.platform === 'posix' && policies.conflictPolicy === 'overwrite_merge_on' && original?.kind === 'file') {
+          temporaryMetadata = await preservePermissions(output, temporaryMetadata, original, signal);
+        }
+
+        // CLOSE consumes the handle even if its reply is lost. Detach it first
+        // so finally cannot stat or close it again on a failed acknowledgement.
+        const closingOutput = output;
         output = undefined;
-        await input.close();
+        await closingOutput.close();
+        const closingInput = input;
         input = undefined;
+        await closingInput.close();
         await verifyCopy(entry);
         await assertGuards(targetFs, [{ path: temporary, metadata: temporaryMetadata }], false, signal);
         checkCancelled(signal);
