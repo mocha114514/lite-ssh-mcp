@@ -6,12 +6,13 @@ A local MCP server that lets an AI operate remote terminals over SSH and upload 
 
 The AI calls the tools. You connect the server to your client, configure SSH logins, and describe your tasks in natural language. Terminals and file transfers are independent; transfers do not require an open terminal.
 
-## 0.2.1 — What's new?
+## 0.2.3 — What's new?
 
-- Fix duplicated or missing terminal history and inaccurate character counts.
-- Improve handling of heavy output and frequent redraws, and fix slow or stalled initialization in some shells.
-- Fix resource management during SFTP channel closure to improve file transfer and cleanup reliability.
-- Add SSH keepalives and improve connection timeout detection and cleanup error reporting.
+- Fix duplicated, missing, or inaccurate terminal output during scrolling and frequent redraws.
+- Fix incorrect command result attribution during consecutive commands and interactive input.
+- Improve SFTP conflict detection, cancellation, and cleanup, and preserve existing destination file permissions when overwriting files.
+- Improve reporting of terminal execution states, exit codes, and errors.
+- Upgrade to MCP TypeScript SDK v2, significantly reducing runtime dependencies while maintaining compatibility with existing tools and clients.
 
 ## Available tools
 
@@ -44,7 +45,7 @@ Add the server to your MCP client, adapting the configuration format to your cli
       "command": "npx",
       "args": [
         "-y",
-        "lite-ssh-mcp@0.1.0"
+        "lite-ssh-mcp@0.2.3"
       ]
     }
   }
