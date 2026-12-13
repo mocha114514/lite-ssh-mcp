@@ -192,7 +192,7 @@ for (const kind of ['false', 'rejected']) {
       `import { TerminalService } from ${JSON.stringify(moduleUrl('terminal/service.js'))};`,
       `import { TransferManager } from ${JSON.stringify(moduleUrl('sftp/manager.js'))};`,
       `import { ConnectionPool } from ${JSON.stringify(moduleUrl('ssh/pool.js'))};`,
-      `import { McpServer } from ${JSON.stringify(import.meta.resolve('@modelcontextprotocol/sdk/server/mcp.js'))};`,
+      `import { McpServer } from ${JSON.stringify(import.meta.resolve('@modelcontextprotocol/server'))};`,
       `const record = name => appendFileSync(${JSON.stringify(marker)}, name + '\\n');`,
       `const dispose = TerminalService.prototype.dispose;`,
       `TerminalService.prototype.dispose = function(closePool = true) {`,

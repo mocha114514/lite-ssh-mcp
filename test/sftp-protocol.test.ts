@@ -3,8 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { createApplication } from '../src/app.js';
 import { CleanupError } from '../src/core/cleanup.js';
 import { startMockSsh } from './helpers/mock-ssh.js';
@@ -105,6 +104,8 @@ test('real SSH/SFTP wire + scoped SDK: binary chunks, hidden files, final-root s
     const accepted = await f.call('upload', { ...f.login, localPath: f.local, remotePath: '/out' });
     assert.equal(accepted.error, false);
     assert.equal(accepted.data.accepted, true);
+    assert.equal(accepted.data.conflictPolicy, 'overwrite_merge_off');
+    assert.equal(accepted.data.symlinkPolicy, 'symlink_follow_off');
     const id = accepted.data.transferId;
     const done = await f.wait(id);
     assert.equal(done.state, 'completed');

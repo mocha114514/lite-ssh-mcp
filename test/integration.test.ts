@@ -3,8 +3,7 @@ import { fixtureRoot } from './helpers/workspace.js';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { resolve, join } from 'node:path';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport, isJSONRPCResponse, type JSONRPCResponse } from '@modelcontextprotocol/client';
 import { createApplication } from '../src/app.js';
 import { LiteSshError } from '../src/core/errors.js';
 import { startMockSsh } from './helpers/mock-ssh.js';
@@ -46,11 +45,19 @@ test('R02 SDK cancellation reaches the concrete terminal through the service wit
       });
       return { ok: true, state: 'pending', inputSent: false, observationCancelled: true };
     });
-    call = client.callTool({ name: 'lite_ssh_terminal_write', arguments: { ...terminal('r02_bound_signal'), actions: [{ type: 'text', text: 'not_dispatched' }] } }, undefined, { signal: controller.signal }).catch(error => error);
+    call = client.callTool({
+      name: 'lite_ssh_terminal_write',
+      arguments: {
+        ...terminal('r02_bound_signal'),
+        actions: [{ type: 'text', text: 'not_dispatched' }]
+      }
+    }, { signal: controller.signal }).catch(error => error);
     const deadline = Date.now() + 3000;
     while (!observed.signal && Date.now() < deadline) await new Promise<void>(resolve => setTimeout(resolve, 5));
-    assert.ok(observed.signal, 'SDK extra.signal must survive dispatch and concrete service binding');
-    controller.abort(); await call;
+    assert.ok(observed.signal, 'SDK ctx.mcpReq.signal must survive dispatch and concrete service binding');
+    assert.equal(observed.signal.aborted, false);
+    controller.abort();
+    assert.ok((await call) instanceof Error, 'The client must reject the cancelled request');
     while (!observed.signal.aborted && Date.now() < deadline) await new Promise<void>(resolve => setTimeout(resolve, 5));
     assert.equal(observed.signal.aborted, true);
     assert.equal(spy.mock.callCount(), 1);
@@ -220,6 +227,64 @@ test('a running editor consumes Enter and :w without fabricating shell rounds', 
   } finally { await app.close(); await ssh.close(); }
 });
 
+test('MCP rejects task-augmented tools/call before business dispatch on the same legacy connection', {
+  timeout: 5_000
+}, async t => {
+  const app = createApplication({ configPath: fixtureRoot('mcp-task', 'unused.json') });
+  const list = t.mock.method(app.store, 'listConfigurations', async () => []);
+  const [peer, transport] = InMemoryTransport.createLinkedPair();
+
+  // Send one raw request at a time. A Client-side capability check must not
+  // be able to satisfy the rejection assertion without reaching the server.
+  const request = async (id: number, method: string, params: Record<string, unknown>) => {
+    const reply = new Promise<JSONRPCResponse>(resolve => {
+      peer.onmessage = message => {
+        if (isJSONRPCResponse(message) && message.id === id) resolve(message);
+      };
+    });
+    await peer.send({ jsonrpc: '2.0', id, method, params });
+    return reply;
+  };
+  const params = { name: 'lite_ssh_list_configurations', arguments: {} };
+  const rejectTask = async (id: number, task: { ttl?: number }) => {
+    const reply = await request(id, 'tools/call', { ...params, task });
+    assert.deepEqual(reply, {
+      jsonrpc: '2.0', id,
+      error: { code: -32603, message: 'Server does not support task creation (required for tools/call)' }
+    });
+  };
+
+  try {
+    await app.server.connect(transport);
+    await peer.start();
+    const init = await request(1, 'initialize', {
+      protocolVersion: '2025-11-25',
+      capabilities: {},
+      clientInfo: { name: 'raw-task-fixture', version: '1' }
+    });
+    assert.ok('result' in init);
+    assert.equal(init.result.protocolVersion, '2025-11-25');
+    await peer.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+
+    await rejectTask(2, {});
+    assert.equal(list.mock.callCount(), 0);
+
+    const normal = await request(3, 'tools/call', params);
+    assert.ok('result' in normal);
+    assert.equal(normal.result.isError, undefined);
+    assert.deepEqual(normal.result.structuredContent, {
+      ok: true, state: 'listed', configurations: [], total: 0, offset: 0, limit: 50, hasMore: false
+    });
+    assert.equal(list.mock.callCount(), 1);
+
+    await rejectTask(4, { ttl: 60_000 });
+    assert.equal(list.mock.callCount(), 1);
+  } finally {
+    await peer.close();
+    await app.close();
+  }
+});
+
 test('MCP registers all thirteen V2 tools; schemas reject removed view/username targeting', { timeout: 15_000 }, async () => {
   const { ssh, app, target } = await fixture(true);
   const client = new Client({ name: 'm0-local-test', version: '1' });
@@ -230,8 +295,16 @@ test('MCP registers all thirteen V2 tools; schemas reject removed view/username 
     const tools = await client.listTools();
     assert.equal(tools.tools.length, 13);
     assert.equal(tools.tools.some(tool => /_run$|_connect$|_disconnect$|history/.test(tool.name)), false);
-    for (const name of ['upload', 'download', 'transfer_list', 'transfer_status', 'transfer_cancel']) {
-      assert.equal(tools.tools.some(tool => tool.name === `lite_ssh_${name}`), true);
+    const names = tools.tools.map(tool => tool.name);
+    assert.deepEqual(names.sort(), [
+      'list_configurations', 'confirm_host_key',
+      'terminal_open', 'terminal_list', 'terminal_write',
+      'terminal_read', 'terminal_resize', 'terminal_close',
+      'upload', 'download', 'transfer_list', 'transfer_status', 'transfer_cancel'
+    ].map(name => `lite_ssh_${name}`).sort());
+    for (const tool of tools.tools) {
+      assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
+      assert.equal(tool.outputSchema?.type, 'object', tool.name);
     }
     const configurations = await client.callTool({ name: 'lite_ssh_list_configurations', arguments: {} });
     assert.equal(JSON.stringify(configurations.structuredContent).includes(ssh.password), false);

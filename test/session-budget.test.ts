@@ -5,8 +5,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { ReadableRecorder } from '../src/cache/recorder.js';
 import type { ConfigStore } from '../src/config/store.js';
 import { LiteSshError } from '../src/core/errors.js';
@@ -16,6 +15,7 @@ import { encodeMarkerOsc } from '../src/shell/protocol.js';
 import type { ConnectionPool } from '../src/ssh/pool.js';
 import type { TransferManager } from '../src/sftp/manager.js';
 import { TerminalService } from '../src/terminal/service.js';
+import { observeToolHandlers } from './helpers/mcp-tool-handlers.js';
 import { fixtureRoot } from './helpers/workspace.js';
 
 const LIMIT = 64;
@@ -122,6 +122,7 @@ async function fixture() {
     recorder, cols: 3, rows: 3, initializationTimeoutMs: 4000, writeWaitMs: 250
   });
   const server = createMcpServer({} as ConfigStore, pool, terminals, {} as TransferManager);
+  const handlers = observeToolHandlers(server);
   const client = new Client({ name: 'owned-bounded-terminal-test', version: '1' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
@@ -131,7 +132,7 @@ async function fixture() {
     const work = client.callTool({
       name: `lite_ssh_terminal_${name}`,
       arguments: { ...target, ...fields }
-    }, undefined, { signal }).then(result => result.structuredContent as Reply);
+    }, { signal }).then(result => result.structuredContent as Reply);
     pending.add(work);
     // Attach immediately, including aborted SDK requests; don't turn an
     // expected rejection into an unhandled rejection during fixture teardown.
@@ -140,7 +141,6 @@ async function fixture() {
   };
   const opened = await call('open', { username: identity.username });
   assert.equal(opened.ok, true);
-  const protocol = server.server as unknown as { _requestHandlerAbortControllers: Map<unknown, unknown> };
   const release = (): void => {
     const done = complete;
     gate = undefined;
@@ -150,7 +150,7 @@ async function fixture() {
   return {
     call, channel,
     flushWaiters: () => queue.waiters.length,
-    activeHandlers: () => protocol._requestHandlerAbortControllers.size,
+    handlers,
     async blockDisk(): Promise<void> {
       writeBlocked = false;
       gate = new Promise<void>(resolve => { complete = resolve; });
@@ -218,7 +218,7 @@ test('F13 public resizes bound queued work and reject overflow before an extra w
     await f.blockDisk();
     const work = Array.from({ length: LIMIT }, (_, index) => resize(f, index));
     // Resizes serialize: the first waits for the pre-window flush, the rest queue behind it.
-    await until(() => f.activeHandlers() === LIMIT && f.flushWaiters() === 1, '64 queued resizes');
+    await until(() => f.handlers.count === LIMIT && f.flushWaiters() === 1, '64 queued resizes');
     await expectLimit(resize(f));
     assert.equal(f.channel.windows.length, 0);
     f.release();
@@ -234,7 +234,7 @@ test('F13 writes and resizes share retained-input credits while the read budget 
   try {
     await f.blockDisk();
     const writes = Array.from({ length: LIMIT }, () => write(f));
-    await until(() => f.activeHandlers() === LIMIT && f.flushWaiters() === 1, '64 retained writes');
+    await until(() => f.handlers.count === LIMIT && f.flushWaiters() === 1, '64 retained writes');
     await expectLimit(resize(f));
     assert.equal(f.channel.windows.length, 0);
     const read = f.call('read');
@@ -251,7 +251,7 @@ test('F13 a full resize queue also blocks new writes without consuming a write o
   try {
     await f.blockDisk();
     const work = Array.from({ length: LIMIT }, (_, index) => resize(f, index));
-    await until(() => f.activeHandlers() === LIMIT && f.flushWaiters() === 1, 'full resize queue');
+    await until(() => f.handlers.count === LIMIT && f.flushWaiters() === 1, 'full resize queue');
     await expectLimit(write(f));
     assert.equal(f.channel.windows.length, 0);
     f.release();
@@ -270,10 +270,11 @@ test('F13 cancelled public read observers retain credits until their real flush 
     await until(() => f.flushWaiters() === LIMIT, '64 retained cancellable reads');
     for (const controller of controllers) controller.abort();
     await Promise.all(reads);
+    await until(() => f.handlers.allAborted(LIMIT), '64 cancelled handlers still at the disk gate');
     assert.equal(f.flushWaiters(), LIMIT);
     await expectLimit(f.call('read'));
     f.release();
-    await until(() => f.activeHandlers() === 0, 'cancelled read retirement');
+    await until(() => f.handlers.count === 0, 'cancelled read retirement');
     assert.equal((await f.call('read')).ok, true);
   } finally { await f.close(); }
 });
@@ -286,16 +287,17 @@ test('F13 cancelled resize observations do not borrow back queued physical windo
     const work = controllers.map((controller, index) => f.call('resize', {
       cols: index % 2 ? 3 : 2, rows: index % 2 ? 3 : 2
     }, controller.signal).catch(error => error));
-    await until(() => f.activeHandlers() === LIMIT && f.flushWaiters() === 1, '64 cancellable resizes');
+    await until(() => f.handlers.count === LIMIT && f.flushWaiters() === 1, '64 cancellable resizes');
     assert.equal(f.channel.windows.length, 0);
     for (const controller of controllers) controller.abort();
     await Promise.all(work);
+    await until(() => f.handlers.allAborted(LIMIT), '64 cancelled handlers still at the disk gate');
     await expectLimit(resize(f));
     await expectLimit(write(f));
     assert.equal(f.flushWaiters(), 1);
     assert.equal(f.channel.windows.length, 0);
     f.release();
-    await until(() => f.activeHandlers() === 0 && f.channel.windows.length === LIMIT, 'cancelled resize retirement');
+    await until(() => f.handlers.count === 0 && f.channel.windows.length === LIMIT, 'cancelled resize retirement');
     assert.equal(f.channel.windows.length, LIMIT);
     assert.equal((await resize(f)).ok, true);
     assert.equal(f.channel.windows.length, LIMIT + 1);
@@ -334,7 +336,7 @@ test('F13 control: the existing 64-write cap is preserved and retires after queu
   try {
     await f.blockDisk();
     const work = Array.from({ length: LIMIT }, () => write(f));
-    await until(() => f.activeHandlers() === LIMIT && f.flushWaiters() === 1, '64 existing write credits');
+    await until(() => f.handlers.count === LIMIT && f.flushWaiters() === 1, '64 existing write credits');
     await expectLimit(write(f));
     f.release();
     assert.ok((await Promise.all(work)).every(result => result.ok === true));
@@ -348,7 +350,7 @@ test('F13 mixed 32 writes plus 32 resizes share one total-64 work budget', { tim
     await f.blockDisk();
     const writes = Array.from({ length: LIMIT / 2 }, () => write(f));
     const resizes = Array.from({ length: LIMIT / 2 }, (_, index) => resize(f, index));
-    await until(() => f.activeHandlers() === LIMIT && f.flushWaiters() === 1, 'mixed retained input work');
+    await until(() => f.handlers.count === LIMIT && f.flushWaiters() === 1, 'mixed retained input work');
     await expectLimit(write(f));
     await expectLimit(resize(f));
     assert.equal(f.channel.windows.length, 0);
@@ -365,14 +367,15 @@ test('F13 cancelled write observers cannot borrow their still-retained work cred
     await f.blockDisk();
     const controllers = Array.from({ length: LIMIT }, () => new AbortController());
     const writes = controllers.map(controller => write(f, controller.signal).catch(error => error));
-    await until(() => f.activeHandlers() === LIMIT && f.flushWaiters() === 1, '64 cancellable retained writes');
+    await until(() => f.handlers.count === LIMIT && f.flushWaiters() === 1, '64 cancellable retained writes');
     for (const controller of controllers) controller.abort();
     await Promise.all(writes);
+    await until(() => f.handlers.allAborted(LIMIT), '64 cancelled handlers still at the disk gate');
     await expectLimit(resize(f));
     await expectLimit(write(f));
     assert.equal(f.channel.windows.length, 0);
     f.release();
-    await until(() => f.activeHandlers() === 0, 'cancelled write retirement');
+    await until(() => f.handlers.count === 0, 'cancelled write retirement');
     assert.equal((await resize(f)).ok, true);
     assert.equal(f.channel.windows.length, 1);
   } finally { await f.close(); }

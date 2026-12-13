@@ -6,9 +6,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
+import { Client, InMemoryTransport, SdkError, SdkErrorCode } from '@modelcontextprotocol/client';
 import { createApplication } from '../src/app.js';
 import type { ConfigStore } from '../src/config/store.js';
 import { endpointKey } from '../src/core/targets.js';
@@ -190,7 +188,7 @@ async function fixture() {
   await client.connect(clientTransport);
   const pending = new Set<Promise<Reply>>();
   const call = (name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<Reply> => {
-    const work = client.callTool({ name, arguments: args }, undefined, { signal })
+    const work = client.callTool({ name, arguments: args }, { signal })
       .then(result => result.structuredContent as Reply);
     pending.add(work);
     void work.then(() => pending.delete(work), () => pending.delete(work));
@@ -297,7 +295,7 @@ test('F14 SDK cancellation retains all 64 actual confirmation credits until work
   try {
     const gate = f.blockMetadata();
     const controllers = Array.from({ length: LIMIT }, () => new AbortController());
-    const reasons = controllers.map(() => new McpError(ErrorCode.RequestTimeout, 'Owned observer cancellation.'));
+    const reasons = controllers.map(() => new SdkError(SdkErrorCode.RequestTimeout, 'Owned observer cancellation.'));
     const calls = controllers.map(controller => f.confirm(controller.signal));
     await until(() => gate.waiters === LIMIT, '64 metadata waiters');
     for (let index = 0; index < LIMIT; index++) controllers[index]!.abort(reasons[index]);

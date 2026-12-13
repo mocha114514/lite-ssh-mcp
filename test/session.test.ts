@@ -16,8 +16,7 @@ import { ScreenModel } from '../src/terminal/screen.js';
 import { SerialQueue } from '../src/core/async.js';
 import { createApplication } from '../src/app.js';
 import { startMockSsh } from './helpers/mock-ssh.js';
-import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client as McpClient, InMemoryTransport } from '@modelcontextprotocol/client';
 import { createMcpServer } from '../src/mcp/server.js';
 import type { TransferManager } from '../src/sftp/manager.js';
 import type { ConfigStore } from '../src/config/store.js';
@@ -538,30 +537,41 @@ test('R02 genuine SDK cancellations free observer quota without double release o
   const controllers: AbortController[] = [];
   const calls: Promise<unknown>[] = [];
   const target = { ip: '127.0.0.1', port: 22, codename: 'r02_sdk_cancel' };
-  try {
-    await server.connect(serverTransport); await client.connect(clientTransport);
+  const write = (text: string, signal?: AbortSignal) => client.callTool({
+    name: 'lite_ssh_terminal_write',
+    arguments: { ...target, actions: [{ type: 'text', text }] }
+  }, { signal });
+  const submitBatch = (prefix: string): void => {
     for (let i = 0; i < 64; i++) {
-      const controller = new AbortController(); controllers.push(controller);
-      calls.push(client.callTool({ name: 'lite_ssh_terminal_write', arguments: { ...target, actions: [{ type: 'text', text: `r02_cancel_${i}` }] } }, undefined, { signal: controller.signal }).catch(error => error));
+      const controller = new AbortController();
+      controllers.push(controller);
+      calls.push(write(`${prefix}_${i}`, controller.signal).catch(error => error));
     }
+  };
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    // callTool can yield before dispatch. Count real channel handoffs before aborting.
+    submitBatch('r02_cancel');
     await waitFor(() => channel.outbound.filter(packet => /^r02_cancel_\d+$/.test(packet)).length === 64, '64 actual SDK handoffs');
-    controllers.forEach(controller => controller.abort()); await Promise.all(calls);
+    controllers.forEach(controller => controller.abort());
+    await Promise.all(calls);
     await waitFor(() => signals.length === 64 && signals.every(signal => signal.aborted), '64 SDK server-side abort signals');
     // Refill every slot: a later 65th rejection proves cancel/finally did not
     // decrement twice and silently allow a negative observer count.
-    for (let i = 0; i < 64; i++) {
-      const controller = new AbortController(); controllers.push(controller);
-      calls.push(client.callTool({ name: 'lite_ssh_terminal_write', arguments: { ...target, actions: [{ type: 'text', text: `r02_refill_${i}` }] } }, undefined, { signal: controller.signal }).catch(error => error));
-    }
+    submitBatch('r02_refill');
     await waitFor(() => channel.outbound.filter(packet => /^r02_refill_\d+$/.test(packet)).length === 64, '64 fresh admissions after cancellations');
-    const overflow = await client.callTool({ name: 'lite_ssh_terminal_write', arguments: { ...target, actions: [{ type: 'text', text: 'r02_must_reject_65' }] } });
+    const overflow = await write('r02_must_reject_65');
     assert.equal((overflow.structuredContent as Record<string, unknown>).code, 'RESOURCE_LIMIT');
     assert.ok(!channel.outbound.includes('r02_must_reject_65'));
     assert.ok(!channel.outbound.some(packet => packet.includes('\x03')));
     assert.equal(session.status, 'open');
   } finally {
-    controllers.forEach(controller => controller.abort()); await Promise.all(calls);
-    await session.close(); await client.close(); await server.close();
+    controllers.forEach(controller => controller.abort());
+    await Promise.all(calls);
+    await session.close();
+    await client.close();
+    await server.close();
   }
 });
 

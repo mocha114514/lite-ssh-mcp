@@ -4,35 +4,20 @@ import { promises as fs } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { PassThrough, Writable, type Readable } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import { test } from 'node:test';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { serializeMessage } from '@modelcontextprotocol/sdk/shared/stdio.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
-import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
+import {
+  LATEST_PROTOCOL_VERSION,
+  serializeMessage,
+  type JSONRPCMessage,
+  type Transport
+} from '@modelcontextprotocol/server';
 import { createApplication } from '../src/app.js';
+import { BoundedStdioTransport, type BoundedStdioOptions } from '../src/mcp/stdio.js';
 import { fixtureRoot } from './helpers/workspace.js';
 
-interface Options {
-  input: Readable;
-  output: Writable;
-  onFatal?: (error: Error) => void;
-  limits?: { maxBytes?: number; closeMs?: number; flushMs?: number; confirmMs?: number };
-}
-type Factory = (options: Options) => Transport;
-const moduleUrl = new URL('../src/mcp/stdio.js', import.meta.url);
-let installed = false;
-let factory: Factory;
-try {
-  const module = await import(moduleUrl.href) as { BoundedStdioTransport: new (options: Options) => Transport };
-  factory = options => new module.BoundedStdioTransport(options);
-  installed = true;
-} catch (error) {
-  const missing = error as { code?: string; url?: string };
-  if (missing.code !== 'ERR_MODULE_NOT_FOUND' || missing.url !== moduleUrl.href) throw error;
-  factory = options => new StdioServerTransport(options.input, options.output);
-}
+const factory = (options: BoundedStdioOptions): Transport => new BoundedStdioTransport(options);
+
 class BlockedOutput extends Writable {
   held = false;
   frames = 0;
@@ -202,7 +187,7 @@ const pause = () => new Promise(resolve => setTimeout(resolve, 50));
 const reply = (id: number, text = 'owned') => ({ jsonrpc: '2.0' as const, id, result: { text } });
 
 test('F15 the bounded stdio product module must be present', () => {
-  assert.equal(installed, true);
+  assert.equal(typeof BoundedStdioTransport, 'function');
 });
 
 test('F15 write(true) is not a successful send before the native callback', async () => {
@@ -225,6 +210,41 @@ test('F15 write(true) is not a successful send before the native callback', asyn
     output.release();
     await Promise.allSettled([sent]);
     await transport.close();
+    input.destroy();
+    output.destroy();
+  }
+});
+
+test('F15 malformed lines consume pump slots and report once without exposing input', async () => {
+  const input = new PassThrough();
+  const output = new BlockedOutput();
+  const io = factory({ input, output });
+  const errors: Error[] = [];
+  const received: JSONRPCMessage[] = [];
+  io.onerror = error => errors.push(error);
+  io.onmessage = message => received.push(message);
+
+  try {
+    await io.start();
+    // The transport's data listener schedules the first pump before this
+    // observer. Line 8 must be delivered in that turn, line 9 only in the next.
+    const firstTurn = new Promise<void>(resolve => {
+      input.once('data', () => setImmediate(resolve));
+    });
+    input.write('OWNED_INVALID_INPUT\n'.repeat(7) + serializeMessage(reply(0)) + serializeMessage(reply(1)));
+    await firstTurn;
+    assert.deepEqual(received, [reply(0)]);
+    assert.equal(input.readableFlowing, false);
+    assert.equal(errors.length, 1);
+    assert.equal((errors[0] as Error & { code: string }).code, 'STDIO_INPUT_FAILED');
+    assert.equal(errors[0]!.message, 'The stdio transport could not complete; no input has been automatically replayed.');
+    assert.ok(!JSON.stringify(errors).includes('OWNED_INVALID_INPUT'));
+
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(received, [reply(0), reply(1)]);
+    assert.equal(input.readableFlowing, true);
+  } finally {
+    await io.close();
     input.destroy();
     output.destroy();
   }
@@ -320,6 +340,7 @@ interface NativeReceipt {
   utc?: string;
   owners?: string[];
   ownerCleanupHeld?: boolean;
+  sameServerClass?: boolean;
 }
 async function bounded<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -349,7 +370,8 @@ async function nativeFixture(holdConfirmation = false) {
   const terminalUrl = pathToFileURL(resolve('dist/terminal/service.js')).href;
   const transferUrl = pathToFileURL(resolve('dist/sftp/manager.js')).href;
   const poolUrl = pathToFileURL(resolve('dist/ssh/pool.js')).href;
-  const mcpUrl = pathToFileURL(resolve('node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js')).href;
+  // Resolve the public ESM entry here, not relative to the isolated preload file.
+  const mcpUrl = import.meta.resolve('@modelcontextprotocol/server');
   if (holdConfirmation) {
     // The real writer can finish every frame and EOF yet stay physically alive.
     // The production parent's existing deadline must stop this exact process.
@@ -399,7 +421,13 @@ const closeServer = McpServer.prototype.close;
 McpServer.prototype.close = function (...args) {
   owners.push('mcp');
   const work = Reflect.apply(closeServer, this, args);
-  void work.then(() => send({ stage: 'owners-complete', facts: io?.facts(), owners: [...owners], ownerCleanupHeld }, () => {
+  void work.then(() => send({
+    stage: 'owners-complete',
+    facts: io?.facts(),
+    owners: [...owners],
+    ownerCleanupHeld,
+    sameServerClass: this.constructor === McpServer
+  }, () => {
     process.removeListener('message', control);
     if (process.connected) process.disconnect();
   }), () => {});
@@ -671,6 +699,7 @@ test('F15 first physical-close confirmation failure notifies CLI while applicati
     f.releaseOwner();
     const completed = await f.receipt('owners-complete', 5000);
     const exit = await bounded(f.exited, 5000, 'post-confirmation application exit');
+    assert.equal(completed.sameServerClass, true, 'The preload and CLI must use the same McpServer class.');
     assert.deepEqual(completed.owners, ['terminal', 'transfer', 'connection', 'mcp']);
     assert.equal(completed.ownerCleanupHeld, false);
     assert.equal(exit.signal, null);

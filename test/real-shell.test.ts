@@ -4,8 +4,8 @@ import { promises as fs } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import type { InputAction, RoundResult, ScreenSnapshot } from '../src/core/types.js';
 import {
   createRealShellEnvironment,
@@ -83,7 +83,7 @@ for (const shell of ['bash', 'zsh', 'fish'] satisfies RealShell[]) {
         const response = await client.callTool({
           name: `lite_ssh_terminal_${operation}`,
           arguments: { ...target, ...args },
-        }, undefined, { timeout: 15_000 });
+        }, { timeout: 15_000 });
         ssh.assertHealthy();
         assert.notEqual(response.isError, true, JSON.stringify(response.structuredContent));
         const reply = response.structuredContent as Reply;

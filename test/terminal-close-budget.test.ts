@@ -5,9 +5,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
+import { Client, InMemoryTransport, SdkError, SdkErrorCode } from '@modelcontextprotocol/client';
 import { ReadableRecorder } from '../src/cache/recorder.js';
 import type { ConfigStore } from '../src/config/store.js';
 import type { ConnectionLease } from '../src/core/types.js';
@@ -16,6 +14,7 @@ import { encodeMarkerOsc } from '../src/shell/protocol.js';
 import type { ConnectionPool } from '../src/ssh/pool.js';
 import type { TransferManager } from '../src/sftp/manager.js';
 import { TerminalService } from '../src/terminal/service.js';
+import { observeToolHandlers } from './helpers/mcp-tool-handlers.js';
 import { fixtureRoot } from './helpers/workspace.js';
 
 type Reply = Record<string, unknown>;
@@ -84,6 +83,7 @@ async function fixture() {
   const pool = { acquire: async () => lease, dispose: async () => undefined } as unknown as ConnectionPool;
   const service = new TerminalService(pool, { recorder, cols: 3, rows: 3, initializationTimeoutMs: 4000 });
   const server = createMcpServer({} as ConfigStore, pool, service, {} as TransferManager);
+  const handlers = observeToolHandlers(server);
   const client = new Client({ name: 'owned-public-close-budget', version: '1' });
   const [peer, transport] = InMemoryTransport.createLinkedPair();
   try {
@@ -96,8 +96,10 @@ async function fixture() {
   }
   const pending = new Set<Promise<Reply>>();
   const call = (name: string, fields: Record<string, unknown> = {}, signal?: AbortSignal): Promise<Reply> => {
-    const work = client.callTool({ name: `lite_ssh_terminal_${name}`, arguments: { ...target, ...fields } },
-      undefined, { signal }).then(result => result.structuredContent as Reply);
+    const work = client.callTool({
+      name: `lite_ssh_terminal_${name}`,
+      arguments: { ...target, ...fields }
+    }, { signal }).then(result => result.structuredContent as Reply);
     pending.add(work);
     void work.then(() => pending.delete(work), () => pending.delete(work));
     return work;
@@ -110,11 +112,10 @@ async function fixture() {
     throw primary;
   }
   const queue = (recorder as unknown as { queue: { waiters: unknown[] } }).queue;
-  const protocol = server.server as unknown as { _requestHandlerAbortControllers: Map<unknown, unknown> };
   const release = (): void => { gate = undefined; unblock?.(); };
   return {
     call, service,
-    handlers: () => protocol._requestHandlerAbortControllers.size,
+    handlers,
     waiters: () => queue.waiters.length,
     release,
     async block(): Promise<void> {
@@ -147,7 +148,7 @@ test('F15 public close64 rejects the 65th caller before shared-owner retirement'
   try {
     await f.block();
     const closing = Array.from({ length: 64 }, () => f.call('close'));
-    await until(() => f.handlers() >= 64 && f.waiters() >= 1);
+    await until(() => f.handlers.count === 64 && f.waiters() >= 1);
     for (let attempt = 0; attempt < 2; attempt++) {
       const result = await quick(f.call('close'));
       assert.equal(result.ok, false);
@@ -158,7 +159,7 @@ test('F15 public close64 rejects the 65th caller before shared-owner retirement'
     f.release();
     const results = await Promise.all(closing);
     assert.equal(results.every(result => result.ok === true && result.cacheRemoved === true), true);
-    await until(() => f.handlers() === 0);
+    await until(() => f.handlers.count === 0);
     assert.equal((await f.call('close')).code, 'TERMINAL_NOT_FOUND');
   } finally { await f.finish(); }
 });
@@ -168,18 +169,19 @@ test('F15 cancelling64 SDK close observations cannot return their real close cre
   try {
     await f.block();
     const controls = Array.from({ length: 64 }, () => new AbortController());
-    const reasons = controls.map(() => new McpError(ErrorCode.RequestTimeout, 'Owned close observation stopped.'));
+    const reasons = controls.map(() => new SdkError(SdkErrorCode.RequestTimeout, 'Owned close observation stopped.'));
     const closing = controls.map(controller => f.call('close', {}, controller.signal));
-    await until(() => f.handlers() >= 64 && f.waiters() >= 1);
+    await until(() => f.handlers.count === 64 && f.waiters() >= 1);
     controls.forEach((controller, index) => controller.abort(reasons[index]));
     const observations = await Promise.allSettled(closing);
     observations.forEach((result, index) => {
       assert.equal(result.status, 'rejected');
       if (result.status === 'rejected') assert.equal(result.reason, reasons[index]);
     });
+    await until(() => f.handlers.allAborted(64));
     assert.equal((await quick(f.call('close'))).code, 'RESOURCE_LIMIT');
     f.release();
-    await until(() => f.handlers() === 0);
+    await until(() => f.handlers.count === 0);
   } finally { await f.finish(); }
 });
 
@@ -188,7 +190,7 @@ test('F15 saturated public-close credits do not block reads or owner disposal', 
   try {
     await f.block();
     const closing = Array.from({ length: 64 }, () => f.call('close'));
-    await until(() => f.handlers() >= 64 && f.waiters() >= 1);
+    await until(() => f.handlers.count === 64 && f.waiters() >= 1);
     const reading = f.call('read');
     await until(() => f.waiters() >= 2);
     let disposed = false;

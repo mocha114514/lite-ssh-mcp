@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { serializeMessage } from '@modelcontextprotocol/sdk/shared/stdio.js';
+import { serializeMessage } from '@modelcontextprotocol/server';
 
 interface Limits { bytes?: number; depth?: number; nodes?: number }
 type Encoder = (value: unknown, limits?: Limits) => Buffer;

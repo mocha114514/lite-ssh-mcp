@@ -6,8 +6,8 @@ import { resolve, join } from 'node:path';
 import { spawnSync, fork } from 'node:child_process';
 import { once } from 'node:events';
 import { pathToFileURL } from 'node:url';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
 const cli = resolve('dist/cli.js');
 
@@ -140,6 +140,8 @@ test('subprocess stdio initialize -> tools/list -> fake-home config -> clean EOF
     await client.connect(transport);
     // Track the exact child PID; the SDK owns only this child, never a process group.
     await fs.writeFile(join(fakeHome, 'child-pid.json'), JSON.stringify({ pid: transport.pid }), 'utf8');
+    assert.equal(client.getProtocolEra(), 'legacy');
+    assert.equal(client.getNegotiatedProtocolVersion(), '2025-11-25');
     const tools = await client.listTools();
     assert.equal(tools.tools.length, 13);
     const list = await client.callTool({ name: 'lite_ssh_list_configurations', arguments: {} });

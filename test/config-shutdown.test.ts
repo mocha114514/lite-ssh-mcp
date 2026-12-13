@@ -6,9 +6,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
+import { Client, InMemoryTransport, SdkError, SdkErrorCode } from '@modelcontextprotocol/client';
 import { createApplication } from '../src/app.js';
 import { fingerprintOf } from '../src/config/fingerprint.js';
 import type { ConfigStore } from '../src/config/store.js';
@@ -287,7 +285,7 @@ async function createShutdownFixture() {
 
   const sdkObservers = new Set<Promise<Record<string, unknown>>>();
   const callTool = (name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> => {
-    const work = client.callTool({ name, arguments: args }, undefined, { signal })
+    const work = client.callTool({ name, arguments: args }, { signal })
       .then(result => (result.structuredContent ?? {}) as Record<string, unknown>);
     sdkObservers.add(work);
     void work.then(() => sdkObservers.delete(work), () => sdkObservers.delete(work));
@@ -483,7 +481,7 @@ test('accepted confirm retains business work on SDK cancel; app.close joins Stor
   f.hooks.closeGates.lock = lockCloseGate;
 
   const abortController = new AbortController();
-  const cancelReason = new McpError(ErrorCode.RequestTimeout, 'Owned unique observer cancel.');
+  const cancelReason = new SdkError(SdkErrorCode.RequestTimeout, 'Owned unique observer cancel.');
   const sdkCall = f.confirmViaSdk(abortController.signal);
 
   await until(() => lockCloseGate.entered, 'owned lock-close finalizer', NATIVE_READY_MS);

@@ -1,4 +1,9 @@
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import {
+  isTaskAugmentedRequestParams,
+  McpServer,
+  ProtocolError,
+  ProtocolErrorCode
+} from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { isIP } from 'node:net';
 import { ConfigStore } from '../config/store.js';
@@ -7,7 +12,7 @@ import { normalizeIp } from '../core/targets.js';
 import { ConnectionPool } from '../ssh/pool.js';
 import { TerminalService } from '../terminal/service.js';
 import { TransferManager } from '../sftp/manager.js';
-import type { InputAction, RoundResult } from '../core/types.js';
+import type { RoundResult } from '../core/types.js';
 
 export const VERSION = '0.2.2';
 const ip = z.string().refine(value => isIP(value) !== 0, 'Use a literal IPv4/IPv6 address.').describe('Configured service IP address.');
@@ -62,6 +67,21 @@ export function createMcpServer(store: ConfigStore, pool: ConnectionPool, termin
   // their concrete owners directly and are not routed through this gate.
   const dispatch = (operation: () => Promise<Record<string, unknown>> | Record<string, unknown>) => respond(operation, isStopping);
   const server = new McpServer({ name: 'lite-ssh-mcp-server', version: VERSION }, { capabilities: { logging: {} } });
+
+  // SDK v2 retains the legacy task schema but dropped v1's capability check.
+  // A task request must never fall through to an ordinary tool call. Reject
+  // outside the tool handler to preserve v1.32.1's JSON-RPC error, not isError.
+  server.server.use('tools/call', (request, ctx, next) => {
+    const { params } = request;
+    if (params?.task !== undefined && isTaskAugmentedRequestParams(params)) {
+      throw new ProtocolError(
+        ProtocolErrorCode.InternalError,
+        'Server does not support task creation (required for tools/call)'
+      );
+    }
+    return next(request, ctx);
+  });
+
   server.registerTool('lite_ssh_list_configurations', {
     title: 'List configured logins', description: 'List configured ip/port/username combinations. Credentials and private-key paths are never returned.',
     inputSchema: z.strictObject(page), outputSchema,
@@ -92,7 +112,7 @@ export function createMcpServer(store: ConfigStore, pool: ConnectionPool, termin
     title: 'Write terminal actions', description: 'Type text, bracketed paste or named keys. Ordinary completion requires a trusted shell END event. Screen changes or input transmission do not prove every key was handled; deadlines never trigger replay.',
     inputSchema: z.strictObject({ ...target, actions: z.array(action).min(1).max(64) }), outputSchema,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
-  }, (args, extra) => dispatch(() => terminals.write(args, args.actions as InputAction[], extra.signal)));
+  }, (args, ctx) => dispatch(() => terminals.write(args, args.actions, ctx.mcpReq.signal)));
   server.registerTool('lite_ssh_terminal_read', {
     title: 'Read current terminal screen', description: 'Read only the current parsed character screen, cursor, styles and round state. No history/view/delta parameter; use local file tools on cachePath for history.',
     inputSchema: z.strictObject(target), outputSchema,

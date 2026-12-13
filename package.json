@@ -27,12 +27,13 @@
     "start": "node dist/cli.js"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.1",
+    "@modelcontextprotocol/server": "2.5.0",
     "@xterm/headless": "6.0.0",
     "ssh2": "1.17.0",
     "zod": "4.6.5"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.5.0",
     "@types/node": "26.6.4",
     "@types/ssh2": "1.15.6",
     "typescript": "7.0.2"

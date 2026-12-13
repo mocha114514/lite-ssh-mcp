@@ -2,14 +2,13 @@ import { fork, type ChildProcess } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import type { Readable, Writable } from 'node:stream';
 import { types } from 'node:util';
-import { ReadBuffer } from '@modelcontextprotocol/sdk/shared/stdio.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import type { JSONRPCMessage, Transport } from '@modelcontextprotocol/server';
 import { LiteSshError } from '../core/errors.js';
 import {
   encodeMessage, measureMessage, MAX_STDIO_FRAME_BYTES,
   STDIO_WRITER_BLOCK_BYTES, StdioEncodingError
 } from './stdio-codec.js';
+import { StdioReader } from './stdio-reader.js';
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -57,7 +56,7 @@ export class BoundedStdioTransport implements Transport {
   onmessage?: Transport['onmessage'];
   private readonly input: Readable;
   private readonly output?: Writable;
-  private readonly reader = new ReadBuffer();
+  private readonly reader = new StdioReader();
   private readonly queue: Frame[] = [];
   private readonly ready = deferred<void>();
   private readonly completion = deferred<void>();
