@@ -506,15 +506,9 @@ export class TerminalSession {
     cycle.published = true;
   }
 
-  /**
-   * Open/publish the submission's round EXACTLY at the byte handoff: called
-   * synchronously after the pre-send flush and immediately before the channel
-   * write. A prompt END observed while the flush was still pending therefore
-   * can only touch a private candidate, never a round for bytes that had not
-   * been handed to the shell yet. Returns this write's submission token (used to
-   * attribute a completion to the writer that actually submitted it).
-   */
-  private handoff(submissions: number, packet = ''): number | undefined {
+  /** Record the physical handoff at its position in the output queue. All
+   * previously received markers have been parsed; later data is still queued. */
+  private recordHandoff(submissions: number, hasCtrlC: boolean): number | undefined {
     if (this.ownershipAmbiguous) return undefined;
     const unresolvedBatch = this.batchOwner;
     this.batchOwner = undefined;
@@ -538,7 +532,6 @@ export class TerminalSession {
       this.pendingTokens = [];
       return undefined;
     }
-    const hasCtrlC = packet.includes('\x03');
     if (hasCtrlC) {
       if (!this.cycle) this.cycle = this.openCycle();
       if (!this.cycle.started) {
@@ -745,12 +738,15 @@ export class TerminalSession {
     if (this.retainedWrites + this.retainedResizes >= 64) {
       throw new LiteSshError('RESOURCE_LIMIT', 'The PTY has reached its 64 retained-input-work budget.');
     }
-    // Set inside the send transaction, before `sent` flips; the initial value is
-    // never observed because the listener ignores events until `sent` is true.
+    // Physical admission and its logical position among received chunks are
+    // distinct. Nothing on the send queue waits for the parser to catch up.
+    let handoffWork = Promise.resolve();
+    let observing = false;
+    let reservedAfterReceipt = false;
     let observeScreenChange = true;
     let ambiguousBatch = false;
-    let initialRevision = this.screen.snapshot().revision;
-    let initialSequence = this.eventSequence;
+    let initialRevision = 0;
+    let initialSequence = 0;
     let sent = false;
     let noOp = false;
     let baseline = this.eventSequence;
@@ -762,21 +758,25 @@ export class TerminalSession {
     let released = false;
     this.activeWrites++;
     this.retainedWrites++;
-    // Cancellation frees only this observer, never the remote input or PTY.
-    // Idempotence covers abort racing ordinary completion and owned close.
+    const releaseToken = (): void => {
+      if (token === undefined) return;
+      // A deadline behind an already-received END leaves this specific owner
+      // on its candidate as an unclaimable placeholder. Actual cancellation
+      // and unresolved queued credits retain the existing ambiguity barrier.
+      const retainedReservation = reservedAfterReceipt && !signal?.aborted;
+      if (this.pendingTokens.includes(token) ||
+          (this.cycle?.owner === token && !this.cycle.started && !retainedReservation && !this.ownerResults.has(token))) {
+        this.ownershipAmbiguous = true;
+      }
+      this.waitingOwners.delete(token);
+      this.ownerResults.delete(token);
+      this.pendingTokens = this.pendingTokens.filter(pending => pending !== token);
+    };
     const releaseObserver = (): void => {
       if (released) return;
       released = true;
       this.activeWrites--;
-      if (token !== undefined) {
-        if (this.pendingTokens.includes(token) ||
-            (this.cycle?.owner === token && !this.cycle.started && !this.ownerResults.has(token))) {
-          this.ownershipAmbiguous = true;
-        }
-        this.waitingOwners.delete(token);
-        this.ownerResults.delete(token);
-        this.pendingTokens = this.pendingTokens.filter(pending => pending !== token);
-      }
+      releaseToken();
       if (timer) clearTimeout(timer);
       if (listener) this.events.off('change', listener);
       if (onAbort) signal?.removeEventListener('abort', onAbort);
@@ -785,6 +785,7 @@ export class TerminalSession {
       listener = (): void => {
         if (!sent) return;
         if (this.failure || this.status !== 'open') { resolve('event'); return; }
+        if (!observing) return;
         const snapshot = this.screen.snapshot();
         // Each active observer owns its completion independently. R1 remains
         // claimable even if R2 has started or overwritten the factual last result.
@@ -821,7 +822,7 @@ export class TerminalSession {
         // flush, then persist everything enqueued so far. A shell END observed
         // while this flush is pending belongs to earlier input and can only
         // touch the private candidate; the round for the bytes below is opened
-        // only after the flush returns (see handoff).
+        // only after the flush returns (see recordHandoff).
         if (preliminary.submissions > 0 && !this.cycle) this.cycle = this.openCycle();
         await this.recorder.flush();
         // Re-encode against the CURRENT screen: the remote may have changed
@@ -831,26 +832,47 @@ export class TerminalSession {
         // anything leaves for the shell.
         if (signal?.aborted) throw new LiteSshError('REQUEST_CANCELLED', 'Observation cancelled before input handoff.', { inputSent: false });
         if (this.status !== 'open' || this.failure) throw this.failure ?? new LiteSshError('TERMINAL_CLOSED', 'The terminal stopped before handoff.');
-        const { packet, submissions } = encodeBatch(actions, this.screen.snapshot());
+        const screenAtSend = this.screen.snapshot();
+        const { packet, submissions } = encodeBatch(actions, screenAtSend);
         if (Buffer.byteLength(packet, 'utf8') > 65_536) throw new LiteSshError('RESOURCE_LIMIT', 'This input batch exceeds the M0 64 KiB transport budget.');
         this.checkInputBudget(packet); // Reject before publishing an unsent round.
-        observeScreenChange = this.activeRound() !== undefined || submissions === 0;
+        const hasCtrlC = packet.includes('\x03');
         ambiguousBatch = submissions > 1;
-        token = this.handoff(submissions, packet);
         const step = this.recorder.recordStep(actions);
         let accepted: number | null = 0;
         const mark = (value: number | null): void => {
           accepted = value;
           onHandoff(value);
         };
-        // Events observed while waiting for the send queue are not post-input observations.
-        initialRevision = this.screen.snapshot().revision;
-        baseline = this.eventSequence;
-        initialSequence = this.eventSequence;
         try {
-          // Queue admission is synchronous, not the retained ssh2 callback.
-          // Record the final local outcome below before yielding to observation.
-          this.enqueueInput(packet, () => mark(null), () => mark(actions.length));
+          this.enqueueInput(packet, () => {
+            // Insert a bookkeeping-only boundary BEFORE native write can
+            // synchronously emit another data event. Never await it here:
+            // Ctrl-C and other input must still reach a busy foreground PTY.
+            const wireAtSend = this.nextWireSequence;
+            initialRevision = screenAtSend.revision;
+            initialSequence = this.eventSequence;
+            handoffWork = this.output.run(async () => {
+              if (!sent) return; // Native admission threw or failed synchronously.
+              const foreground = this.cycle?.started === true;
+              observeScreenChange = this.activeRound() !== undefined || submissions === 0;
+              reservedAfterReceipt = this.nextWireSequence !== wireAtSend;
+              token = this.recordHandoff(submissions, hasCtrlC);
+              // An abort can win during write itself. Account for real input
+              // in order, then retire any new credit without reviving its waiter.
+              if (released) { releaseToken(); return; }
+              baseline = this.eventSequence;
+              // Existing interactive writes may report the foreground prompt
+              // just rendered. A command waiter must never wake on that old frame.
+              if (!foreground) {
+                initialRevision = this.screen.snapshot().revision;
+                initialSequence = baseline;
+              }
+              observing = true;
+              listener?.();
+            }).catch(error => this.fail(error, 'TERMINAL_WRITE_FAILED'));
+            mark(null);
+          }, () => mark(actions.length));
         } catch (error) {
           this.fail(error, 'TERMINAL_WRITE_FAILED');
           throw error;
@@ -913,11 +935,9 @@ export class TerminalSession {
       return { ...this.current(), inputSent: true, inputHandled: 'unknown', cacheMayBeIncomplete: true };
     } finally {
       releaseObserver();
-      // The send is awaited above, so this also covers cancelled queued sends.
-      // Do not free retained work merely because observation or handoff ended.
-      this.retainedWrites--;
-      // batchOwner is a bounded origin retained after cancellation/expiry:
-      // neither event proves all queued input was handled.
+      // An early cancellation returns immediately, but its queued bookkeeping
+      // still occupies one of the 64 retained-work slots until it actually runs.
+      void handoffWork.then(() => { this.retainedWrites--; });
     }
   }
 
